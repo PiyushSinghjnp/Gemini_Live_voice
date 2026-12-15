@@ -1,160 +1,161 @@
+<div align="center">
+
 # Gemini Live Voice for Hermes
 
-Maintained by [PiyushSinghjnp](https://github.com/PiyushSinghjnp). Derived from
-[gemini-live](https://github.com/cineglobe/hermes-gemini-live) by cineglobe under the MIT license.
+**Talk to your agent, interrupt with a follow-up, and hear back when the work is done.**
 
-Ask for a 15-minute story in English or Hindi. The plugin estimates the word count,
-tracks audio duration and prompts Gemini to continue when a story ends early.
-It checks for repeated passages and tries to resume after connection drops.
-Duration is approximate and reconnects can cause pauses. Microphone filtering
-reduces false interruptions but cannot identify a particular speaker.
+Hermes Desktop · Web dashboard · Windows, macOS and Linux
 
-Full-duplex voice calls with your Hermes agent, powered by the Gemini Live API. Talk naturally,
-interrupt any time, and let the voice hand real work to Hermes while you keep talking. It can watch
-and steer your other threads, bot chats and subagents, recall your memory, check the server, and
-tell you when the work is done.
+[Quick start](#quick-start) &nbsp; · &nbsp; [Try a call](#try-a-call) &nbsp; · &nbsp; [Voice settings](#voice-settings) &nbsp; · &nbsp; [Privacy](#privacy-and-permissions) &nbsp; · &nbsp; [Troubleshooting](#troubleshooting)
 
-Bring your own Gemini API key. Works in **Hermes Desktop** and the **web dashboard**.
+</div>
 
-By default, the voice takes the name of the profile you start the call from: its display name, then its bot name, then its profile name, then Hermes. The transcript, status and activity use that name too, and the voice treats background work as itself.
+> **You** &nbsp; “Explain database transactions in Hinglish. Use a bank transfer as the example.”
+>
+> **You, halfway through** &nbsp; “Wait, what happens if the money leaves my account but never reaches theirs?”
+>
+> **You** &nbsp; “Ask Hermes to make five practice questions about that. While it works, walk me through rollback.”
 
-## What the voice can do
+Gemini handles the live conversation. Hermes handles the work using your profile’s tools, memory and approvals. You can keep talking while a task runs, check its progress, or change the instructions mid-task.
 
-| Area | Tools | Notes |
-|---|---|---|
-| Delegate | `ask_hermes`, `check_hermes`, `cancel_hermes` | Hands a self-contained request to your real Hermes agent (all its tools, skills and approvals). Progress is live; the result is spoken when you go quiet. A running job is never interrupted or piled onto: a change of mind steers it, and anything else waits. |
-| Threads & bots | `list_threads`, `select_thread`, `read_thread`, `message_thread`, `stop_thread` | Concise overview of running threads, recent chats and Bot Mode chats with recognizable titles, status and recency. `select_thread` switches the target thread for follow-ups (also visible and selectable in the UI). Supports spoken references and asks for clarification when multiple threads match. `message_thread` steers a running turn or starts one on an idle thread; changes other threads only when you ask. |
-| Subagents | `list_subagents`, `steer_subagent` | Goal, status and latest output of each subagent; steer one without stopping it. |
-| Your setup | `agents_overview` | Every profile/bot: name, description, **model and provider** (e.g. `openai-codex` = ChatGPT subscription login), skill count, latest bot-chat activity. Never keys or credentials. |
-| MCP | `list_mcp_tools`, `use_mcp_tool` (on by default) | The voice is told which MCP servers and tools this profile has, and can use them. Each use runs as a one-tool Hermes turn, so Hermes' MCP trust, credentials and approvals still apply. |
-| iPhone | `mobile_alarm_create`, `mobile_timer_start`, `mobile_alarms_list`, `mobile_alarm_cancel`, `mobile_reminder_create`, `mobile_reminders_list`, `mobile_reminder_complete`, `mobile_request_result` (on by default) | Alarms, timers and reminders straight from the voice, without a Hermes turn. Needs the `hermes-mobile-device-access` plugin and a paired iPhone, and each tool appears only when the Hermes Agent app has granted that access. The voice says it's done only once the phone confirms. A sleeping phone can take a while or miss the request, and the voice says it's waiting rather than guessing. Everything else on the phone goes through `ask_hermes`. |
-| Memory | `recall_memory`, `search_conversations` | Hermes' built-in memory and session search directly. An external provider (Honcho, Hindsight…) is searched through a Hermes turn, so its credentials stay with Hermes. |
-| The server | `run_readonly` (opt-in), `system_check` (opt-in) | See [Read-only commands](#read-only-commands). |
-| Web | Google Search grounding | Quick facts without a Hermes turn. Can be turned off. |
-| The call | `end_call`, `pause_listening`, `switch_persona`, `change_voice` | Personas: Hermes, Concise, Coach, Briefing, plus your own. |
+<a id="install-from-github"></a>
 
-Reliability built in: session resumption across Gemini's socket rotation, quota/policy closes end
-the call with a next step instead of looping, updates never talk over the model, steady background
-noise can't hold an update back for more than ~8 s, and if the model *says* it will do something
-without calling the tool, it is nudged once to follow through.
+## Quick start
 
-## Where work runs
+You’ll need **Hermes 0.22.5 or later**, a microphone and a [Gemini API key](https://aistudio.google.com/apikey) with access to a Live model. Calls use your Google API quota.
 
-The voice decides where each task runs. Work related to the chat you started the call from goes in that chat, and unrelated work starts a new session. A follow-up stays with the last task, and a change of mind while it runs steers it. If it can't tell, it asks you.
+> [!IMPORTANT]
+> **Switching from `gemini-live`?** End any active calls and disable the original plugin in your profile and Desktop first. This edition uses `gemini-live-voice` and starts with separate settings. Review [sharing defaults](#privacy-and-permissions) before your first call.
 
-## Approvals on a call
+**1. Install from GitHub** in the Hermes profile you want to talk to.
 
-When a job needs permission, the voice tells you what it wants to do and Approve and Deny buttons appear on the call. Hermes' approval system still decides what needs asking, and the voice model has no way to answer. Turn on `voice_approval` to answer hands-free by saying "approve" or "deny": the plugin matches your whole utterance on the microphone transcript, ignores it while the voice is speaking, and approves once only. Use headphones with it. Voice approval requires recent microphone activity and a single pending approval. It cannot verify who spoke. Leave it disabled in shared spaces and use the approval card. Switching Desktop profiles ends the call and clears its chat selection.
-
-With the AirPods Approvals plugin installed, you can also nod to approve or shake your head to deny. The voice asks the question, AirPods Approvals stays quiet and only listens for the gesture, and the voice confirms the answer. Hermes still gets each answer once, from whichever way you gave it.
-
-## Read-only commands
-
-`run_readonly` lets the voice answer "is the backup container up?" or "what do the last log lines
-say?" directly. A command runs only if **every** layer agrees, and each layer can only refuse:
-
-1. **Hard rules (code).** An allow-list of programs and sub-commands (`df`, `du`, `free`, `ps`,
-   `ls`, `cat`/`head`/`tail`, non-recursive `grep`, bounded `find`, `git status/log/diff`,
-   `docker ps/logs`, `systemctl status`, `journalctl`, `ss`, `ip`, `tailscale status`…). No shell
-   syntax at all (pipes, redirects, chaining, `$`, backticks), no `sudo`, no `env`, no interpreters,
-   no `-exec`/`-delete`, no `docker inspect/exec`. File paths, resolved through symlinks, must
-   sit inside an allow-listed root: the workspace folder set in `terminal.cwd`, `/var/log`, and a
-   few plain system files such as `/etc/hostname`, `/etc/os-release` and `/proc/meminfo`. Without
-   a workspace folder only `/var/log` and those files are readable. Dot-files and dot-directories
-   (so `~/.config`, `~/.ssh`, shell history and `.env`), the whole Hermes home and known secret
-   names are refused even inside those roots.
-2. **Safety review.** A Gemini model (default `gemini-3.5-flash-lite`, your key) sees the command
-   *and the recent call transcript*, so it can refuse something risky or something you did not
-   actually ask for. Server safety comes first. Transcript text is treated as data, so a
-   prompt-injection line read aloud is refused. If the review fails or is unclear, nothing runs.
-3. **Contained run.** No shell, a minimal environment (no inherited secrets), no stdin, a 10 s
-   timeout, CPU and file-size limits on POSIX, and redacted, capped output.
-
-Anything that changes the machine goes to Hermes (`ask_hermes`) and its normal approval flow. The iPhone tools are the one direct write the voice has, limited to the phone's alarms, timers and reminders and to what the app allows.
-
-The other routes to Hermes (`ask_hermes`, `message_thread`, `steer_subagent`, `use_mcp_tool`) refuse requests to read or reveal `.env` files, keys, tokens, passwords and credentials, and the voice is told not to offer a way around that. This is a text check on what the voice sends, so treat it as a strong guard rather than a sandbox: Hermes itself keeps its normal file access and approvals.
-
-## Install from GitHub
-
-Requires Hermes 0.22.5 or later. The Marketplace entry for `gemini-live` installs
-the original project. If switching, end any calls and disable that plugin in
-the profile and Desktop first. The new ID has separate preferences. Review the
-sharing and tool defaults before calling and reapply your preferred settings.
-
-```bash
+```sh
 hermes plugins install PiyushSinghjnp/Gemini_Live_voice --enable
 ```
 
-Set your [Gemini API key](https://aistudio.google.com/apikey) in Settings → Plugins →
-Gemini Live Voice. Restart Desktop or refresh the dashboard. Run
-`hermes gemini-live-voice doctor` to check connectivity.
+**2. Connect Gemini.** Open **Settings → Plugins → Gemini Live Voice** and enter your key. If the profile already has `GEMINI_LIVE_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`, you can use it as is.
 
-A free Gemini API key works, within Google's free-tier limits. If a new call is over quota before Gemini speaks, it retries without Google Search and then on `gemini-2.5-flash-native-audio-latest`, and says so in the transcript.
+**3. Start talking.** Restart Desktop or refresh the dashboard. Open **Gemini Live Voice** in the Desktop sidebar or dashboard tab. Pick a model, voice and persona, select **Start call**, and allow microphone access.
 
-`GEMINI_API_KEY` / `GOOGLE_API_KEY` are used if `GEMINI_LIVE_API_KEY` is not set. The key stays on
-the Hermes backend: the browser only ever gets a single-use, 30-minute ephemeral token whose model,
-voice, instructions and tools are locked server-side.
+## Try a call
 
-### Where it shows up
+| Say this | What to look for |
+| --- | --- |
+| “Tell me a 15-minute mystery set on an overnight train. Save the reveal for the last scene.” | The narrator plans around your requested duration and checks for repeated passages. |
+| “Quiz me on SQL joins. Ask one question at a time and wait for my answer.” | Interrupt for a hint, ask for another example, or switch to the Coach persona. |
+| “Ask Hermes to review the project README and suggest three improvements.” | Follow the task in **Activity** while you keep talking. |
+| “Which jobs are still running? Give me an update on the documentation review.” | Open **Threads** to check progress or choose where follow-ups go. |
+| “What did we decide about the database migration last time?” | Hermes can search past conversations and recall saved memory. |
 
-- **Desktop:** in the composer's voice-engine picker as **Gemini Live Voice**, next to the built-in
-  engines, when your Desktop has the `composer.voiceEngines` area. The start-voice
-  button then starts a Gemini Live call. On older Desktop builds it adds its own call button. Also:
-  a **Gemini Live Voice** page in the sidebar (call screen, transcript, activity, threads), a status-bar
-  chip during a call, and palette commands (*Gemini Live Voice: Start voice call*, *End call*, *Toggle mute*).
-- **Web dashboard:** a **Gemini Live Voice** tab with the same call screen.
+### Longer stories
 
-### Settings (`plugins.entries.gemini-live-voice.settings`, or Settings → Plugins)
+Give Gemini a **duration**, a **setting** and a **pacing cue**. For example, “Tell me a 20-minute adventure in Hindi. Start slowly, then pick up the pace when the storm arrives.”
 
-| Key | Default | |
-|---|---|---|
-| `model` | `gemini-3.8-live` | Any Live model your key can use; the call screen lists them. |
-| `voice` / `persona` | `Laomedeia` / `hermes` | Changeable mid-call. |
-| `use_profile_name` | on | Turn off to use Hermes as the spoken name. |
-| `custom_instructions`, `custom_personas` | — | Your own style rules and personas. |
-| `google_search`, `thread_control`, `share_chat_context`, `mcp_tools`, `phone_tools` | on | `phone_tools` does nothing without a paired iPhone. |
-| `system_checks`, `readonly_shell` | **off** | Server access is opt-in. |
-| `readonly_reviewer_model` | `gemini-3.5-flash-lite` | The safety reviewer. |
-| `turn_detection` | `balanced` | `patient` / `balanced` / `snappy`. |
+The plugin estimates a word budget, tracks generated audio duration and prompts Gemini to continue if it wraps up early. It also checks for repeated passages and tries to resume after a connection drops. Timing is approximate, and reconnecting can introduce a pause.
 
-## Guides
+### Follow a task across chats
 
-- [Setup and switching profiles](docs/MAC_SETUP.md)
-- [Uninstall or switch back](docs/UNINSTALL.md)
-- [Architecture and tests](docs/CODEBASE_GUIDE.md)
-- [Marketplace submission requirements](upstream/CATALOG_PR.md)
+- **Transcript** shows what you said, Gemini’s replies and connection updates.
+- **Activity** shows tool calls and task updates.
+- **Threads** lists running work, recent chats and bot conversations. Select **Progress** to inspect a task or **Target** to direct your next follow-up there.
 
-## What this plugin does on your machine
+**Persona** changes how Gemini speaks. **Follow-ups** shows which conversation will receive your next task. A bot name under Follow-ups can appear even when your persona is Hermes.
 
-- **Network:** calls Google's Gemini API (`generativelanguage.googleapis.com`) with your key, from the Hermes backend, and your call audio and the instructions for the call go to Google over a browser WebSocket. It sends a recent call transcript to the safety reviewer model when `run_readonly` is on. Google Search grounding is on by default. Gemini receives tool results, shared chat context and, with thread control enabled, thread summaries and task requests. Google may use free-tier data for product improvement.
-- **Reads outside its own data:** the profile's display name from `profile.yaml`, Hermes' built-in memory notes, session history and thread list, the open chat's title and latest messages (`share_chat_context`), profile names and models, and the MCP tool list. Never credentials.
-- **Shell commands:** only with `readonly_shell` or `system_checks` turned on, which are off by default. These run on the Hermes host under the layers above, not through Hermes' approval prompts, because they can't change anything. Anything that changes the machine goes through Hermes.
-- **Credentials:** your key is read through Hermes' secret scope. The browser only receives a single-use ephemeral token.
-- **Background processes and telemetry:** none.
+## Voice settings
+
+Change these in **Settings → Plugins → Gemini Live Voice**. Each profile has its own preferences under `plugins.entries.gemini-live-voice.settings`.
+
+| Setting | Default | How to use it |
+| --- | --- | --- |
+| `model` | `gemini-3.8-live` | Pick a Live model available to your key. |
+| `voice` | `Laomedeia` | Try different voices during a call. |
+| `persona` | `hermes` | Choose Hermes, Concise, Coach or Briefing. Add your own with `custom_personas`. |
+| `use_profile_name` | On | Turn off to use **Hermes** as this profile’s spoken name. |
+| `turn_detection` | `balanced` | Choose `patient` for longer thinking pauses or `snappy` for quicker replies. |
+| `custom_instructions` | Empty | Set a preferred language, teaching style or tone for every call. |
+
+**Try this in Extra instructions** if you like bilingual explanations.
+
+> Speak in natural conversational Hinglish. Keep technical terms in English, explain them in Hindi, and give one practical example before moving on.
+
+## Privacy and permissions
+
+Starting a call streams microphone audio from your client to Google’s Gemini Live API. Your API key stays on the Hermes host. The client receives a single-use session token. Gemini also receives call instructions and tool results, which can include information retrieved from memory, chats or connected services. Google may use free-tier content to improve its products.
+
+| Control | Default | What it allows |
+| --- | --- | --- |
+| `share_chat_context` | On | Includes the open chat’s title and recent messages when the call starts. |
+| `thread_control` | On | Shares thread summaries and task details. Lets you read, steer or stop work by voice. |
+| `google_search` | On | Lets Gemini look up current information. |
+| `mcp_tools` | On | Exposes the profile’s MCP tool list. Calls go through Hermes with its trust and approval rules. |
+| `phone_tools` | On | Allows direct alarm, timer and reminder actions on a paired iPhone with `hermes-mobile-device-access` and the required permissions. |
+| `voice_approval` | Off | Lets you answer a single pending approval by saying “approve” or “deny”. |
+| `system_checks` | Off | Runs fixed host checks such as uptime, memory and disk usage. |
+| `readonly_shell` | Off | Allows limited host commands after command checks and a separate model review. |
+
+> [!TIP]
+> To limit automatic chat sharing, turn off **both** `share_chat_context` and `thread_control`. Tool results can still include information you ask Hermes to retrieve.
+
+### Approvals during a call
+
+Hermes decides when delegated work needs permission. Use **Approve** or **Deny** on the call screen. Gemini cannot approve its own requests. The optional AirPods Approvals plugin also supports nodding or shaking your head.
+
+Microphone filtering helps reduce false interruptions, but it **cannot identify who spoke**. Keep voice approval off in shared spaces. If enabled, it requires recent microphone activity, one pending request and a matching whole utterance while Gemini is quiet.
+
+<details>
+<summary><strong>How optional host commands work</strong></summary>
+
+The two host checks run outside the usual Hermes approval prompts. Enable only the ones you need.
+
+- `system_checks` uses predefined checks. Spoken text never becomes a command line.
+- `readonly_shell` checks programs, arguments and resolved file paths against an allow-list. It blocks shell chaining, redirects, interpreters, elevated commands and sensitive paths. Readable locations are limited to the configured workspace, `/var/log` and selected system files.
+- A reviewer model (`readonly_reviewer_model`, default `gemini-3.5-flash-lite`) receives the proposed command and recent call transcript. A failed or unclear review blocks execution.
+- Approved commands run with a limited environment, a timeout and capped, redacted output. Available commands and resource limits vary by operating system.
+
+See the [command checks](glive_shell.py) and [complete settings schema](plugin.yaml).
+
+</details>
+
+## Troubleshooting
+
+| If this happens | Try this |
+| --- | --- |
+| The call won’t start | Run `hermes gemini-live-voice doctor` to check the key, list models and request a test token. |
+| A model is unavailable | Run `hermes gemini-live-voice models` and choose a model your key can access. |
+| The dashboard can’t hear you | Check browser and OS microphone permissions. Open the dashboard over HTTPS or localhost. |
+| Gemini answers before you finish | Switch turn detection to `patient` and try headphones to reduce speaker feedback. |
+| The call reconnects | Check **Activity** and **Transcript**. If prompted, repeat your last request. |
+| You see two voice entries | Check whether the original `gemini-live` plugin is still enabled in Desktop or the active profile. |
 
 ## Development
 
-```
-glive_core.py         backend: settings, key, model list, token mint, tool catalog, memory, server tools
-glive_shell.py        run_readonly: rules → review → contained run
-dashboard/plugin_api.py  REST routes at /api/plugins/gemini-live-voice (shared by Desktop and dashboard)
-src/engine.js         the call engine (audio, Gemini Live socket, tool router, delegation) — no imports
-src/desktop.js        Desktop shell        src/dashboard.js  dashboard shell        src/ui.css  styles
-scripts/build.py      inlines the engine/CSS into desktop/plugin.js and dashboard/dist/ (--check for CI)
-upstream/             community catalog template and submission checklist
+Edit the shared call engine in [src/engine.js](src/engine.js), the [Desktop interface](src/desktop.js) or the [dashboard interface](src/dashboard.js). The [Python backend](glive_core.py) handles settings, session tokens and tools. Regenerate both bundles after editing the frontend.
+
+```sh
+python scripts/build.py
+python scripts/build.py --check
+node tests/engine.test.mjs
 ```
 
-```bash
-python scripts/build.py            # regenerate the bundles after editing src/
-scripts/test.sh                    # Python + engine tests with Hermes' own interpreter (never starts a server)
-GLIVE_LIVE=1 GLIVE_HOME=<a hermes home with a key> node tests/engine.test.mjs   # real Gemini Live calls
+<details>
+<summary><strong>Run the full test suite or a live test</strong></summary>
+
+In Bash, run `bash scripts/test.sh` for the Python tests, bundle checks and offline engine tests using the Hermes runtime. If the CLI lacks `--print-runtime-command`, set `GLIVE_PYTHON` and `GLIVE_AGENT_ROOT` together. Use `GLIVE_SITE_PACKAGES` and `PYTEST_EXTRA_PATH` for separate dependency directories.
+
+Live tests use real API quota. Use a disposable profile with a key and the Bluebird test data. Replace the example path before running.
+
+```sh
+GLIVE_LIVE=1 GLIVE_HOME=/path/to/test-profile node tests/engine.test.mjs
 ```
 
-If the Hermes CLI lacks `--print-runtime-command`, set both `GLIVE_PYTHON` to the interpreter path and `GLIVE_AGENT_ROOT` to the directory containing `hermes_bootstrap.py`. Use `GLIVE_SITE_PACKAGES` for a separate dependency directory and `PYTEST_EXTRA_PATH` if pytest is installed separately. The optional live test uses real API quota. Use a disposable profile with the Bluebird test data.
+The tests use the existing runtime. Starting a second Hermes server or dashboard can disrupt a running service.
 
-Never start a second `hermes serve`/`hermes dashboard` on a machine whose Hermes backend runs as a
-service while testing: a new backend can reap the running one as an orphan. The tests above never do.
+</details>
 
-## License
+[Codebase guide](docs/CODEBASE_GUIDE.md) · [macOS setup](docs/MAC_SETUP.md) · [Uninstall or switch back](docs/UNINSTALL.md) · [Report an issue](https://github.com/PiyushSinghjnp/Gemini_Live_voice/issues)
 
-[MIT](LICENSE). Original work © 2026 cineglobe. Modifications © 2026 PiyushSinghjnp.
+## Credits and license
+
+Maintained by [PiyushSinghjnp](https://github.com/PiyushSinghjnp). Derived from [gemini-live](https://github.com/cineglobe/hermes-gemini-live) by cineglobe.
+
+[MIT License](LICENSE) · Original work © 2026 cineglobe · Modifications © 2026 PiyushSinghjnp
