@@ -1,0 +1,218 @@
+/* Gemini Live — shared styles for the Desktop half and the dashboard tab. Theme tokens only:
+   Desktop exposes --ui-*, the dashboard --color-*; each rule falls back from one to the other. */
+.glive-page {
+  --gl-accent: var(--ui-accent, var(--color-primary));
+  --gl-text: var(--ui-text-primary, var(--color-foreground));
+  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));
+  --gl-line: var(--ui-stroke-tertiary, var(--color-border));
+  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));
+  --gl-red: var(--ui-red, var(--color-destructive));
+  --gl-green: var(--ui-green, var(--color-primary));
+  --gl-yellow: var(--ui-yellow, var(--color-primary));
+  display: grid;
+  grid-template-columns: minmax(18rem, 26rem) minmax(0, 1fr);
+  gap: 1rem;
+  height: 100%;
+  min-height: 0;
+  padding: 1rem;
+  color: var(--gl-text);
+  font-size: 0.8125rem;
+  box-sizing: border-box;
+}
+@media (max-width: 760px) {
+  .glive-page { grid-template-columns: 1fr; overflow: auto; }
+}
+.glive-bar, .glive-status, .glive-composer-btn--live {
+  --gl-accent: var(--ui-accent, var(--color-primary));
+  --gl-text: var(--ui-text-primary, var(--color-foreground));
+  --gl-dim: var(--ui-text-tertiary, var(--color-muted-foreground));
+  --gl-line: var(--ui-stroke-tertiary, var(--color-border));
+  --gl-soft: var(--ui-bg-quaternary, var(--color-muted));
+  --gl-red: var(--ui-red, var(--color-destructive));
+}
+.glive-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1.25rem 1rem;
+  border: 1px solid var(--gl-line);
+  border-radius: 10px;
+  min-height: 0;
+  overflow: auto;
+}
+.glive-stage__phase { font-size: 1.05rem; font-weight: 600; letter-spacing: 0.01em; }
+.glive-orb { display: block; flex: none; }
+.glive-controls { display: flex; gap: 0.5rem; margin-top: 0.25rem; }
+.glive-pickers { display: grid; grid-template-columns: 1fr; gap: 0.5rem; width: 100%; margin-top: 0.5rem; }
+.glive-field { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); align-items: center; gap: 0.5rem; }
+.glive-field__label { color: var(--gl-dim); font-size: 0.75rem; }
+.glive-select { width: 100%; min-width: 0; }
+.glive-native-select {
+  width: 100%; min-width: 0; padding: 0.3rem 0.4rem; border-radius: 6px;
+  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit;
+}
+.glive-type { width: 100%; }
+.glive-input {
+  width: 100%; box-sizing: border-box; padding: 0.45rem 0.6rem; border-radius: 6px;
+  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit; outline: none;
+}
+.glive-input:focus { border-color: var(--gl-accent); }
+.glive-setup {
+  display: flex; flex-direction: column; align-items: center; gap: 0.4rem; text-align: center;
+  padding: 0.75rem; border-radius: 8px; background: var(--gl-soft); width: 100%; box-sizing: border-box;
+}
+.glive-error { color: var(--gl-red); text-align: center; max-width: 24rem; }
+.glive-side {
+  display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--gl-line); border-radius: 10px; overflow: hidden;
+}
+.glive-tabs { display: flex; gap: 0.25rem; padding: 0.4rem; border-bottom: 1px solid var(--gl-line); }
+.glive-tab {
+  border: 0; background: transparent; color: var(--gl-dim); font: inherit; padding: 0.3rem 0.7rem;
+  border-radius: 6px; cursor: pointer;
+}
+.glive-tab:hover { color: var(--gl-text); background: var(--gl-soft); }
+.glive-tab--on { color: var(--gl-text); background: var(--gl-soft); font-weight: 600; }
+.glive-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.glive-empty { padding: 2rem 1rem; color: var(--gl-dim); text-align: center; }
+.glive-line { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 0.5rem; line-height: 1.45; }
+.glive-line__who { color: var(--gl-dim); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; padding-top: 0.1rem; }
+.glive-line--assistant .glive-line__who { color: var(--gl-accent); }
+.glive-line--system .glive-line__text { color: var(--gl-dim); font-style: italic; }
+.glive-cards { display: flex; flex-direction: column; gap: 0.5rem; flex: none; }
+.glive-card { flex: none; border: 1px solid var(--gl-line); border-radius: 8px; padding: 0.6rem 0.7rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.glive-card--working { border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent); background: color-mix(in srgb, var(--gl-accent) 5%, transparent); }
+.glive-card--failed { border-color: color-mix(in srgb, var(--gl-red) 55%, transparent); }
+.glive-card__head { display: flex; align-items: center; gap: 0.4rem; min-width: 0; }
+.glive-card__head > button { margin-left: auto; flex: none; }
+.glive-card__req { color: var(--gl-text); word-break: break-word; }
+.glive-card__result { color: var(--gl-dim); white-space: pre-wrap; max-height: 12rem; overflow: auto; }
+.glive-act { flex: none; display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
+.glive-act--error { color: var(--gl-red); }
+.glive-thread { display: flex; gap: 0.55rem; align-items: flex-start; padding: 0.5rem 0.45rem; border-bottom: 1px solid var(--gl-line); border-radius: 6px; }
+.glive-thread--target { background: color-mix(in srgb, var(--gl-accent) 9%, transparent); border-color: color-mix(in srgb, var(--gl-accent) 30%, transparent); }
+.glive-thread--working { border-left: 2px solid var(--gl-green); padding-left: 0.5rem; }
+.glive-thread__body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.25rem; }
+.glive-thread__title { display: flex; gap: 0.4rem; align-items: center; justify-content: space-between; min-width: 0; flex-wrap: wrap; }
+.glive-thread__heading { display: flex; align-items: baseline; gap: 0.35rem; min-width: 0; flex: 1; }
+.glive-thread__meta { display: flex; align-items: center; gap: 0.3rem; flex-wrap: wrap; flex: none; }
+.glive-thread__actions { display: flex; gap: 0.3rem; flex-wrap: wrap; margin-top: 0.15rem; align-items: center; }
+.glive-thread__btn {
+  border: 1px solid var(--gl-line); background: transparent; color: var(--gl-text); font: inherit;
+  font-size: 0.7rem; padding: 0.14rem 0.45rem; border-radius: 5px; cursor: pointer; line-height: 1.3;
+}
+.glive-thread__btn:hover:not(:disabled) { background: var(--gl-soft); }
+.glive-thread__btn:disabled { opacity: 0.5; cursor: default; }
+.glive-thread__btn--on {
+  border-color: color-mix(in srgb, var(--gl-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--gl-accent) 14%, transparent);
+  color: var(--gl-accent); font-weight: 600;
+}
+.glive-thread__btn--danger {
+  border-color: color-mix(in srgb, var(--gl-red) 55%, transparent);
+  color: var(--gl-red);
+}
+.glive-thread__btn--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--gl-red) 12%, transparent); }
+.glive-badge {
+  display: inline-flex; align-items: center; padding: 0.05rem 0.35rem; border-radius: 999px;
+  font-size: 0.66rem; background: var(--gl-soft); color: var(--gl-dim); white-space: nowrap;
+}
+.glive-badge--accent {
+  background: color-mix(in srgb, var(--gl-accent) 16%, transparent);
+  color: var(--gl-accent); font-weight: 600;
+}
+.glive-badge--busy {
+  background: color-mix(in srgb, var(--gl-green) 16%, transparent);
+  color: var(--gl-green); font-weight: 600;
+}
+.glive-target-strip {
+  display: flex; align-items: center; gap: 0.45rem; width: 100%; box-sizing: border-box;
+  padding: 0.45rem 0.6rem; border-radius: 8px; border: 1px solid var(--gl-line);
+  background: var(--gl-soft); font-size: 0.74rem; min-width: 0;
+}
+.glive-target-strip--pinned {
+  border-color: color-mix(in srgb, var(--gl-accent) 42%, transparent);
+  background: color-mix(in srgb, var(--gl-accent) 8%, transparent);
+}
+.glive-target-strip__info { display: flex; flex-direction: column; gap: 0.08rem; min-width: 0; flex: 1; }
+.glive-target-strip__row { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }
+.glive-target-strip__actions { display: flex; gap: 0.25rem; flex: none; }
+.glive-threads-bar {
+  display: flex; flex-direction: column; gap: 0.4rem; padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--gl-line);
+}
+.glive-threads-bar__top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.glive-threads-filters { display: flex; align-items: center; gap: 0.25rem; flex-wrap: wrap; }
+.glive-threads-filter {
+  border: 0; background: transparent; color: var(--gl-dim); font: inherit; font-size: 0.72rem;
+  padding: 0.16rem 0.45rem; border-radius: 5px; cursor: pointer;
+}
+.glive-threads-filter:hover { color: var(--gl-text); background: var(--gl-soft); }
+.glive-threads-filter--on { color: var(--gl-text); background: var(--gl-soft); font-weight: 600; }
+.glive-thread-panel {
+  margin-top: 0.3rem; padding: 0.45rem 0.55rem; border-radius: 6px;
+  background: var(--gl-soft); border: 1px solid var(--gl-line);
+  display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.74rem;
+}
+.glive-thread-panel__head { display: flex; align-items: center; justify-content: space-between; gap: 0.4rem; }
+.glive-thread-panel__msg { display: flex; gap: 0.4rem; line-height: 1.35; }
+.glive-thread-panel__who { color: var(--gl-dim); font-size: 0.68rem; text-transform: uppercase; min-width: 2.8rem; flex: none; }
+.glive-thread-form { display: flex; gap: 0.35rem; margin-top: 0.25rem; align-items: center; }
+.glive-thread-form .glive-input { padding: 0.28rem 0.45rem; font-size: 0.74rem; }
+.glive-thread-feedback { font-size: 0.72rem; color: var(--gl-dim); }
+.glive-thread-feedback--error { color: var(--gl-red); }
+.glive-tab-badge {
+  display: inline-flex; align-items: center; justify-content: center; margin-left: 0.35rem;
+  padding: 0 0.35rem; min-width: 1rem; height: 1rem; border-radius: 999px; font-size: 0.66rem;
+  background: color-mix(in srgb, var(--gl-green) 20%, transparent); color: var(--gl-green); font-weight: 600;
+}
+.glive-strong { font-weight: 600; }
+.glive-dim { color: var(--gl-dim); }
+.glive-small { font-size: 0.72rem; }
+.glive-mono { font-variant-numeric: tabular-nums; }
+.glive-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.glive-dot {
+  display: inline-block; flex: none; width: 0.5rem; height: 0.5rem; border-radius: 50%;
+  background: var(--gl-accent); margin-top: 0.3rem;
+  animation: glive-pulse 1.6s ease-in-out infinite;
+}
+.glive-dot--muted { background: var(--gl-dim); animation: none; }
+.glive-dot--idle { background: var(--gl-dim); animation: none; }
+.glive-dot--accent { background: var(--gl-accent); animation: none; }
+.glive-dot--bot { background: var(--ui-purple, var(--gl-accent)); animation: none; }
+.glive-dot--busy { background: var(--ui-green, var(--gl-accent)); }
+@keyframes glive-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+/* composer bar (Desktop) */
+.glive-bar {
+  display: flex; align-items: center; gap: 0.55rem; padding: 0.35rem 0.5rem; margin: 0 0 0.35rem;
+  border-radius: 8px; background: color-mix(in srgb, var(--gl-accent) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--gl-accent) 28%, transparent); color: var(--gl-text);
+  font-size: 0.75rem; min-width: 0;
+}
+.glive-bar--error {
+  background: color-mix(in srgb, var(--gl-red) 9%, transparent);
+  border-color: color-mix(in srgb, var(--gl-red) 30%, transparent);
+}
+.glive-bar__text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.glive-bar__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.05rem; }
+.glive-bar__status { display: flex; gap: 0.35rem; align-items: baseline; }
+.glive-bar__caption { color: var(--gl-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.glive-chip {
+  flex: none; display: inline-flex; align-items: center; gap: 0.3rem; padding: 0.1rem 0.45rem; border-radius: 999px;
+  background: var(--gl-soft); color: var(--gl-text); white-space: nowrap; max-width: 14rem; overflow: hidden;
+}
+.glive-chip > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.glive-icon--danger { color: var(--gl-red) !important; }
+.glive-icon--warn { color: var(--ui-yellow, var(--gl-accent)) !important; }
+.glive-composer-btn--live { color: var(--gl-accent) !important; animation: glive-pulse 1.6s ease-in-out infinite; }
+.glive-status {
+  display: inline-flex; align-items: center; gap: 0.3rem; border: 0; background: transparent; cursor: pointer;
+  color: var(--gl-text); font: inherit; font-size: 0.6875rem; padding: 0 0.4rem;
+}
+.glive-status .glive-dot { margin-top: 0; width: 0.4rem; height: 0.4rem; }
+
+.glive-card__approval { display: grid; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--gl-line, var(--ui-border, rgba(127,127,127,.25))); }
+.glive-card__actions { display: flex; gap: 8px; }
+.glive-thread--open { cursor: pointer; border-radius: 6px; }
+.glive-thread--open:hover { background: var(--ui-hover, rgba(127,127,127,.1)); }

@@ -1,0 +1,29 @@
+name: gemini-live-voice
+title: Gemini Live Voice
+repo: https://github.com/PiyushSinghjnp/Gemini_Live_voice
+sha: <full 40-character commit sha>
+description: >-
+  Voice calls with timed story narration, repeated passage detection and session recovery
+  in Hermes Desktop and the web dashboard. Supports delegation, thread control, memory,
+  MCP tools and optional paired iPhone actions. Disclosure — Derived from gemini-live
+  by cineglobe. Starting a call streams microphone audio to generativelanguage.googleapis.com
+  using a single-use token. The API key stays in Hermes. Gemini receives instructions,
+  tool results, recent chat content when share_chat_context is enabled and recent thread
+  summaries and task requests when thread_control is enabled. Google Search is on by default.
+  On the free tier Google may use this content for product improvement. Delegation uses
+  normal Hermes permissions and approvals. Paired phone tools can change alarms, reminders
+  and timers directly when enabled. Opt-in system_checks and readonly_shell run bounded
+  host commands. The command reviewer receives recent transcript text. No plugin telemetry
+  or persistent background service.
+maintainer: PiyushSinghjnp
+tier: community
+category: voice
+requires_hermes: ">=0.22.5"
+docs_url: https://github.com/PiyushSinghjnp/Gemini_Live_voice#readme
+version: "1.4.0"
+platforms: [linux, macos, windows]
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
