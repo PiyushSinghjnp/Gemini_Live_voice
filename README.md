@@ -22,7 +22,7 @@ Gemini handles the live conversation. Hermes handles the work using your profile
 
 ## Quick start
 
-You’ll need **Hermes 0.22.5 or later**, a microphone and a [Gemini API key](https://aistudio.google.com/apikey) with access to a Live model. Calls use your Google API quota.
+You’ll need **Hermes 0.22.5 or later**, a microphone and a [Gemini API key](https://aistudio.google.com/apikey) with access to Gemini 4 Live. Calls use your Google API quota.
 
 > [!IMPORTANT]
 > **Switching from `gemini-live`?** End any active calls and disable the original plugin in your profile and Desktop first. This edition uses `gemini-live-voice` and starts with separate settings. Review [sharing defaults](#privacy-and-permissions) before your first call.
@@ -35,12 +35,13 @@ hermes plugins install PiyushSinghjnp/Gemini_Live_voice --enable
 
 **2. Connect Gemini.** Open **Settings → Plugins → Gemini Live Voice** and enter your key. If the profile already has `GEMINI_LIVE_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`, you can use it as is.
 
-**3. Start talking.** Restart Desktop or refresh the dashboard. Open **Gemini Live Voice** in the Desktop sidebar or dashboard tab. Pick a model, voice and persona, select **Start call**, and allow microphone access.
+**3. Start talking.** Restart Desktop or refresh the dashboard. Open **Gemini Live Voice** in the Desktop sidebar or dashboard tab. Choose your voice and persona, select **Start call**, and allow microphone access.
 
 ## Try a call
 
 | Say this | What to look for |
 | --- | --- |
+| “Hey Hermes, what’s going on?” | Expect a casual greeting. To check on work, ask “What’s going on with my active tasks?” |
 | “Tell me a 15-minute mystery set on an overnight train. Save the reveal for the last scene.” | The narrator plans around your requested duration and checks for repeated passages. |
 | “Quiz me on SQL joins. Ask one question at a time and wait for my answer.” | Interrupt for a hint, ask for another example, or switch to the Coach persona. |
 | “Ask Hermes to review the project README and suggest three improvements.” | Follow the task in **Activity** while you keep talking. |
@@ -53,6 +54,12 @@ Give Gemini a **duration**, a **setting** and a **pacing cue**. For example, “
 
 The plugin estimates a word budget, tracks generated audio duration and prompts Gemini to continue if it wraps up early. It also checks for repeated passages and tries to resume after a connection drops. Timing is approximate, and reconnecting can introduce a pause.
 
+### Speaking during reconnection
+
+When the call says **Reconnecting — Still listening**, you can keep speaking. The plugin holds up to 15 seconds of unsent microphone audio in memory. **Sending buffered speech** means it is delivering that audio in order while you can continue talking. Mute, pause or end the call to discard anything still queued. Audio already handed to the socket is never resent.
+
+If the buffer fills, wait for the connection to return and repeat the request. For a protected action, give a fresh approval after recovery or use the on-screen controls. The plugin cannot recover audio that the browser never captured, including when the operating system suspends the microphone.
+
 ### Follow a task across chats
 
 - **Transcript** shows what you said, Gemini’s replies and connection updates.
@@ -63,11 +70,21 @@ The plugin estimates a word budget, tracks generated audio duration and prompts 
 
 ## Voice settings
 
+New calls default to **Gemini 4 Live**. Choose a **Thinking** level before you start a call. Pick **Fast (default)** for quick conversation and stories. Try **Low**, **Medium** or **High** for questions that take several steps. Your selection survives normal reconnects.
+
+For overlapping voice conversations, select **Gemini Live Duplex 1** under **Model** before starting a call. The next call returns to Gemini 4 Live. Duplex uses Medium when Fast is selected. Choose Low, Medium or High to override it. A Duplex quota error switches the call to Gemini 4 Live with recent transcript context. Check any pending task before asking again.
+
+[Duplex](https://aistudio.google.com/docs/live-api/duplex) is optimized for English. It bills for connected time, including muted silence. End the call when finished. Use Gemini 4 Live for typed turns, timed story prompts and workflows that need spoken task updates.
+
+In Thinking mode the plugin briefly holds short replies to filter out spoken progress updates. You may see **Thinking…** until Gemini finishes. Long answers begin streaming after a short delay, and timed stories stream immediately. The Gemini service can take considerably longer to answer in Thinking mode.
+
+If Gemini reports a tool failure without issuing the call, the plugin can switch to **Fast** for the rest of the call. Watch **Transcript** for the switch and any request to repeat an instruction. A specific English memory lookup such as “Search my memory for my preferred editor” can retry once after a failed reply or ten seconds of progress without a tool call. The retry allows only that read-only lookup. Commands that could change something require a fresh request.
+
 Change these in **Settings → Plugins → Gemini Live Voice**. Each profile has its own preferences under `plugins.entries.gemini-live-voice.settings`.
 
 | Setting | Default | How to use it |
 | --- | --- | --- |
-| `model` | `gemini-3.8-live` | Pick a Live model available to your key. |
+| `model` | `gemini-4-live` | Default for each call. The call screen offers Duplex 1 for one call. |
 | `voice` | `Laomedeia` | Try different voices during a call. |
 | `persona` | `hermes` | Choose Hermes, Concise, Coach or Briefing. Add your own with `custom_personas`. |
 | `use_profile_name` | On | Turn off to use **Hermes** as this profile’s spoken name. |
@@ -121,9 +138,10 @@ See the [command checks](glive_shell.py) and [complete settings schema](plugin.y
 | If this happens | Try this |
 | --- | --- |
 | The call won’t start | Run `hermes gemini-live-voice doctor` to check the key, list models and request a test token. |
-| A model is unavailable | Run `hermes gemini-live-voice models` and choose a model your key can access. |
+| A model is unavailable | Run `hermes gemini-live-voice models` to check Gemini 4 Live access. A quota error before the first reply triggers one retry without Search. |
 | The dashboard can’t hear you | Check browser and OS microphone permissions. Open the dashboard over HTTPS or localhost. |
 | Gemini answers before you finish | Switch turn detection to `patient` and try headphones to reduce speaker feedback. |
+| The screen shows **Thinking…** after a short question | Check **Activity** for a running task. For quicker everyday replies, select **Fast** before your next Gemini 4 Live call. |
 | The call reconnects | Check **Activity** and **Transcript**. If prompted, repeat your last request. |
 | You see two voice entries | Check whether the original `gemini-live` plugin is still enabled in Desktop or the active profile. |
 
@@ -147,6 +165,10 @@ Live tests use real API quota. Use a disposable profile with a key and the Blueb
 ```sh
 GLIVE_LIVE=1 GLIVE_HOME=/path/to/test-profile node tests/engine.test.mjs
 ```
+
+On Windows with PowerShell 7 and an installed speech voice, `node tests/duplex_live.mjs` checks the synthetic audio clock and response assertions offline. For a live run, set `GLIVE_HOME` to a disposable test profile and choose one flag. Use `GLIVE_DUPLEX_LIVE=1` for ten minutes of Duplex or `GLIVE_FOUR_LIVE=1` for fifteen minutes of Gemini 4 Live. Both consume API quota.
+
+The test sends synthetic speech, mutes one question and disconnects halfway through. The Gemini 4 test asks a question during the disconnection and compares the captured speech with the outgoing audio in order. It also checks playback, one expected answer per unmuted question, timing gaps and unexpected speech between questions. A model fallback fails the test. Review the transcript for paraphrases or other comments the keyword checks may miss.
 
 The tests use the existing runtime. Starting a second Hermes server or dashboard can disrupt a running service.
 

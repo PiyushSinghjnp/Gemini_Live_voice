@@ -1,11 +1,12 @@
 // Live end-to-end check against the real Gemini Live API (costs a few cents of audio).
 //
-//   GLIVE_LIVE=1 GLIVE_HOME=/path/to/hermes_home [GLIVE_MODEL=id] node tests/engine.test.mjs
+//   GLIVE_LIVE=1 GLIVE_HOME=/path/to/hermes_home node tests/engine.test.mjs
 //
 // The token is minted by the real Python backend (glive_core.create_session) under GLIVE_HOME,
 // using that profile's key. Hermes itself is faked at the gateway boundary; no server is started.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -13,20 +14,23 @@ import { NativeWebSocket, installBrowserFakes, loadEngine } from './fakes.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
-function runtime() {
+const execute = promisify(execFile)
+
+async function runtime() {
   const { GLIVE_PYTHON: python, GLIVE_AGENT_ROOT: agentRoot } = process.env
   if (python || agentRoot) {
     assert.ok(python && agentRoot, 'Set both GLIVE_PYTHON and GLIVE_AGENT_ROOT')
     return { python, agentRoot }
   }
-  const cmd = JSON.parse(execFileSync('hermes', ['--print-runtime-command'], { encoding: 'utf8' }))
+  const { stdout } = await execute('hermes', ['--print-runtime-command'], { encoding: 'utf8', windowsHide: true })
+  const cmd = JSON.parse(stdout)
   const detectedRoot = /sys\.path\.insert\(0, '([^']+)'/.exec(cmd.at(-1))[1]
 
   return { python: cmd[0], agentRoot: detectedRoot }
 }
 
-function backend(fn, payload) {
-  const { python, agentRoot } = runtime()
+export async function backend(fn, payload) {
+  const { python, agentRoot } = await runtime()
   const code = `
 import json, sys, os
 if os.environ.get("GLIVE_SITE_PACKAGES"):
@@ -48,7 +52,12 @@ print(json.dumps(out))
   delete env.GOOGLE_API_KEY
   delete env.GEMINI_API_KEY
 
-  return JSON.parse(execFileSync(python, ['-I', '-c', code], { input: JSON.stringify(payload), env, encoding: 'utf8' }))
+  // Keep the audio clock running while the isolated helper mints a new token.
+  const task = execute(python, ['-I', '-c', code], { env, encoding: 'utf8', windowsHide: true })
+  task.child.stdin.on('error', () => {}) // An early exit is reported by the task.
+  task.child.stdin.end(JSON.stringify(payload))
+  const { stdout } = await task
+  return JSON.parse(stdout)
 }
 
 const wait = async (pred, ms, label) => {
@@ -86,7 +95,7 @@ export async function runLive() {
   const engine = createGeminiLiveEngine({
     rest: async (path, opts) => {
       if (path === '/session') return backend('session', opts.body)
-      if (path === '/tool') return { ok: true, result: backend('tool', opts.body) }
+      if (path === '/tool') return { ok: true, result: await backend('tool', opts.body) }
       throw new Error(path)
     },
     rpc: async (method, params) => {
@@ -115,7 +124,7 @@ export async function runLive() {
   }
 
   await check('connects with a backend-minted ephemeral token', async () => {
-    await engine.start(process.env.GLIVE_MODEL ? { model: process.env.GLIVE_MODEL } : {})
+    await engine.start({})
     await wait(() => engine.snapshot().phase !== 'connecting', 15000, 'connect')
     await new Promise(r => setTimeout(r, 1500)) // quota/policy rejections arrive just after setup
     assert.equal(engine.snapshot().phase, 'live', engine.snapshot().error)

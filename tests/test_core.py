@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 
 def _stub_google(core, monkeypatch):
     calls = []
@@ -15,6 +17,9 @@ def _stub_google(core, monkeypatch):
         if url.startswith(core.TOKEN_URL):
             return {"name": "auth_tokens/test-token"}
         return {"models": [
+            {"name": "models/gemini-live-duplex-1"},
+            {"name": "models/gemini-4-live", "displayName": "Gemini 4 Live",
+             "supportedGenerationMethods": ["bidiGenerateContent"]},
             {"name": "models/gemini-3.8-live", "displayName": "Gemini 3.8 Live",
              "supportedGenerationMethods": ["bidiGenerateContent"]},
             {"name": "models/gemini-3.5-transcribe-live", "displayName": "Transcribe",
@@ -52,6 +57,25 @@ def test_windows_system_queries(home, core, monkeypatch):
         assert core.system_check(name)["output"], name
 
 
+def test_gemini_4_thinking_is_locked_and_scoped_to_each_session(home, core, monkeypatch):
+    home.write(env="GEMINI_LIVE_API_KEY=sk-test-123\n")
+    calls = _stub_google(core, monkeypatch)
+    for level in ("low", "medium", "HIGH"):
+        result = core.create_session({"model": "models/gemini-4-live", "thinking_level": level})
+        setup = calls[-1]["body"]["bidiGenerateContentSetup"]
+        assert result["thinking_level"] == level.lower()
+        assert setup["generationConfig"]["thinkingConfig"] == {"thinkingLevel": level.upper()}
+        assert all(d["behavior"] == "NON_BLOCKING" for d in setup["tools"][0]["functionDeclarations"])
+        assert {"googleSearch": {}} in setup["tools"]
+    for request in ({"model": "gemini-4-live"}, {"model": "gemini-4-live", "thinking_level": "minimal"}):
+        assert core.create_session(request)["thinking_level"] == "minimal"
+        setup = calls[-1]["body"]["bidiGenerateContentSetup"]
+        assert "thinkingConfig" not in setup["generationConfig"]
+        assert all("behavior" not in d for d in setup["tools"][0]["functionDeclarations"])
+    with pytest.raises(core.GeminiApiError, match="thinking level"):
+        core.create_session({"model": "gemini-4-live", "thinking_level": "XHIGH"})
+
+
 def test_session_locks_setup_and_never_returns_the_key(home, core, monkeypatch):
     home.write(env="GEMINI_LIVE_API_KEY=sk-test-123\n")
     calls = _stub_google(core, monkeypatch)
@@ -62,7 +86,7 @@ def test_session_locks_setup_and_never_returns_the_key(home, core, monkeypatch):
     mint = calls[-1]
     assert mint["key"] == "sk-test-123" and mint["body"]["uses"] == 1
     setup = mint["body"]["bidiGenerateContentSetup"]
-    assert setup["model"] == "models/gemini-3.8-live"
+    assert setup["model"] == "models/gemini-4-live"
     instruction = setup["systemInstruction"]["parts"][0]["text"]
     assert "silently outline connected scenes" in instruction
     assert "Follow updated remaining-time cues silently" in instruction
@@ -105,9 +129,13 @@ def test_overrides_are_validated(home, core, monkeypatch):
         assert exc.status == 400
     else:
         raise AssertionError("bad model accepted")
-    out = core.create_session({"persona": "not-a-persona", "voice": "x; rm -rf", "model": "gemini-2.5-flash-native-audio-latest"})
+    for old in ('gemini-2.5-flash-native-audio-latest', 'models/gemini-3.8-live'):
+        with pytest.raises(core.GeminiApiError, match='Only Gemini 4 Live'):
+            core.create_session({'model': old})
+    assert not calls
+    out = core.create_session({"persona": "not-a-persona", "voice": "x; rm -rf"})
     assert out["persona"] == "hermes" and out["voice"] == core.DEFAULT_VOICE
-    assert calls[-1]["body"]["bidiGenerateContentSetup"]["model"] == "models/gemini-2.5-flash-native-audio-latest"
+    assert calls[-1]["body"]["bidiGenerateContentSetup"]["model"] == "models/gemini-4-live"
 
 
 def test_settings_drive_tools_and_personas(home, core, monkeypatch):
@@ -122,7 +150,7 @@ def test_settings_drive_tools_and_personas(home, core, monkeypatch):
     names = {d["name"] for d in setup["tools"][0]["functionDeclarations"]}
     assert "system_check" in names and "list_threads" not in names and "steer_hermes" in names
     assert not any("googleSearch" in t for t in setup["tools"])
-    assert setup["model"] == "models/gemini-3.8-live-extended-thinking"
+    assert setup["model"] == "models/gemini-4-live"
     assert out["persona"] == "pirate-captain"
     assert "friendly pirate" in setup["systemInstruction"]["parts"][0]["text"]
 
@@ -141,7 +169,7 @@ def test_resume_handle_and_context_ride_in_the_locked_setup(home, core, monkeypa
 def test_model_list_keeps_conversational_live_models(home, core, monkeypatch):
     _stub_google(core, monkeypatch)
     ids = [m["id"] for m in core.list_live_models("k2")]
-    assert ids == ["gemini-3.8-live"]
+    assert ids == ["gemini-4-live", "gemini-live-duplex-1"]
     assert "gemini-3.5-transcribe-live" in [m["id"] for m in core.list_live_models("k2", include_all=True)]
 
 
@@ -260,6 +288,9 @@ def test_voice_tries_before_it_says_no(home, core):
     assert "if the update confirms it" in text
     assert "first person" in text
     assert "HER-meez" in text
+    assert "answer the pending question once in that style" in text
+    assert "Model interruption frequency" not in text
+    assert "Follow updated remaining-time cues silently" in text
     assert "ask the user where" not in text.lower()
     assert core._POLICY.count("[Hermes update]") == 1
 
@@ -295,7 +326,7 @@ def test_phone_tools_follow_the_grants_on_the_phone(home, core, monkeypatch):
     monkeypatch.setattr(core, "_phone_registry", lambda: _FakePhone())
     assert "mobile_reminder_create" in _tool_names(core, settings)
     assert not any(n.startswith("mobile_") for n in _tool_names(core, {**settings, "phone_tools": False}))
-    setup, routes = core.build_setup(settings, model="m", voice="Kore", persona="hermes", context={"time_zone": "Europe/London"})
+    setup, routes = core.build_setup(settings, model=core.DEFAULT_MODEL, voice="Kore", persona="hermes", context={"time_zone": "Europe/London"})
     text = setup["systemInstruction"]["parts"][0]["text"]
     assert "iPhone is paired" in text and "Europe/London" in text
     assert {"name": "mobile_alarm_create", "where": "server"} in routes
@@ -369,7 +400,7 @@ def test_agent_is_named_after_the_profile(home, core):
     assert "Speak of all background work as your own" in text and "never call yourself Hermes" in text
     assert "[Hermes update]" in text
     assert "HER-meez" not in text
-    setup, _ = core.build_setup(settings, model="m", voice="Kore", persona="hermes", context={})
+    setup, _ = core.build_setup(settings, model=core.DEFAULT_MODEL, voice="Kore", persona="hermes", context={})
     decls = {d["name"]: d for d in setup["tools"][0]["functionDeclarations"]}
     assert "Hand a request to Reach" in decls["ask_hermes"]["description"]
     assert "Steer work Reach is running" in decls["steer_hermes"]["description"]
@@ -440,3 +471,32 @@ def test_metrics_only_initialize_missing_history(tmp_path):
         assert path.read_text(encoding="utf-8") == damaged
     with pytest.raises(ValueError):
         load(tmp_path)
+
+def test_duplex_is_opt_in_and_scoped(home, core, monkeypatch):
+    home.write(env="GEMINI_LIVE_API_KEY=private-key\n")
+    requests = []
+
+    def google(url, key, body):
+        requests.append((url, body))
+        if url == core.INTERACTIONS_URL:
+            return {"id": "test-interaction", "model": core.DUPLEX_MODEL}
+        assert url == core.INTERACTIONS_URL + "/test-interaction/auth_tokens"
+        return {"auth_token": "auth_tokens/session"}
+
+    monkeypatch.setattr(core, "_google_request", google)
+    for level in ("minimal", "low", "high"):
+        session = core.create_session({"model": core.DUPLEX_MODEL, "thinking_level": level})
+        body = requests[-2][1]
+        assert body["store"] is False and body["generation_config"]["thinking_level"] == (
+            "medium" if level == "minimal" else level)
+        instruction = body["system_instruction"]
+        assert "Answer ordinary questions and arithmetic directly from knowledge" in instruction
+        assert "keep talking" not in instruction
+        assert "answer the pending question once in that style" in instruction
+        assert "Model interruption frequency: LOW" in instruction
+        assert "Only the user can answer approvals" in instruction
+        assert "Secrets stay private" in instruction
+        assert session["interaction_id"] == "test-interaction"
+        assert session["token"] == "auth_tokens/session" and "private-key" not in str(session)
+        assert {t["name"] for t in body["tools"] if t["type"] == "function"} == {r["name"] for r in session["tools"]}
+    assert core.load_settings()["model"] == "gemini-4-live"

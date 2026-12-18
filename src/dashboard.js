@@ -290,16 +290,22 @@
   function phaseLabel(call) {
     if (!call) return 'Ready'
     if (call.phase === 'connecting') return 'Connecting…'
-    if (call.phase === 'reconnecting') return 'Reconnecting…'
+    if (call.phase === 'reconnecting') {
+      if (call.muted) return 'Reconnecting — Muted'
+      if (call.micRecovery === 'full') return 'Reconnecting — Buffer full'
+      if (call.micRecovery === 'listening') return 'Reconnecting — Still listening'
+      return 'Reconnecting…'
+    }
     if (call.phase === 'error') return 'Call failed'
     if (call.phase === 'ending') return 'Ending…'
     if (call.phase !== 'live') return 'Ready'
     if (call.muted) return call.pausedUntil ? 'Paused' : 'Muted'
+    if (call.micRecovery === 'sending') return 'Sending buffered speech…'
     if (call.modelSpeaking) return 'Speaking'
     const delegations = getDelegations(call)
     if (delegations.some(d => d && d.approval)) return `${call.agentName} needs you`
     if (delegations.some(d => d && d.status === 'working')) return `${call.agentName} is working`
-    return call.userSpeaking ? 'Hearing you' : 'Listening'
+    return call.userSpeaking ? 'Hearing you' : call.thinking ? 'Thinking…' : call.recentlyConnected ? 'Connected' : 'Listening'
   }
 
   function isActive(call) {
@@ -741,7 +747,7 @@
                           h(
                             'div',
                             { style: { display: 'flex', gap: '0.25rem' } },
-                            props.live
+                            props.live && props.call?.model !== GL_DUPLEX
                               ? h(
                                   'button',
                                   {
@@ -791,33 +797,25 @@
   function GeminiLivePage() {
     const call = useCall()
     const [status, setStatus] = useState(null)
-    const [models, setModels] = useState([])
     const [tab, setTab] = useState('transcript')
     const [text, setText] = useState('')
-    const [choice, setChoice] = useState({ model: '', voice: '', persona: '' })
+    const [choice, setChoice] = useState({ voice: '', persona: '', thinkingLevel: 'minimal' })
 
     useEffect(() => {
       rest('/status')
-        .then(s => {
-          setStatus(s)
-          if (s && s.configured) {
-            rest('/models')
-              .then(m => setModels((m && m.models) || []))
-              .catch(() => undefined)
-          }
-        })
+        .then(setStatus)
         .catch(err => setStatus({ ok: false, error: (err && err.message) || String(err) }))
       void engine.refreshThreads({ scope: 'all' }).catch(() => undefined)
     }, [])
 
     const live = isActive(call)
+    const [nextModel, setNextModel] = useState(GL_MODEL)
+    const model = live ? call.model : nextModel
+    const duplex = model === GL_DUPLEX
     const workingThreads = call && call.threads ? call.threads.filter(t => t.working).length : 0
     const settings = (status && status.settings) || {}
-    const model = choice.model || call.model || settings.model || 'gemini-3.8-live'
     const voice = choice.voice || call.voice || settings.voice || 'Laomedeia'
     const persona = choice.persona || call.persona || settings.persona || 'hermes'
-    const modelOptions = models.length ? models.map(m => ({ id: m.id, label: m.label })) : [{ id: model, label: model }]
-    if (!modelOptions.some(o => o.id === model)) modelOptions.unshift({ id: model, label: model })
     const voiceOptions = ((status && status.voices) || [voice]).map(v => ({ id: v, label: v }))
     const personaOptions = ((status && status.personas) || [{ id: persona, label: persona }]).map(p => ({ id: p.id, label: p.label }))
     const notConfigured = status && status.ok && !status.configured
@@ -830,7 +828,7 @@
         { className: 'glive-stage' },
         h(Orb, { phase: call.phase, size: 208 }),
         h('div', { className: 'glive-stage__phase' }, phaseLabel(call)),
-        h('div', { className: 'glive-dim' }, live ? h('span', null, `${call.model} · ${call.voice} · ${call.personaLabel} · `, h(Elapsed, { since: call.startedAt })) : 'Full-duplex voice with your Hermes agent'),
+        h('div', { className: 'glive-dim' }, live ? h('span', null, `${glModelLabel(model)} · ${call.voice} · ${call.personaLabel} · `, h(Elapsed, { since: call.startedAt })) : 'Full-duplex voice with your Hermes agent'),
         call.phase === 'error' ? h('div', { className: 'glive-error' }, call.error) : null,
         status && status.ok === false ? h('div', { className: 'glive-error' }, status.error || 'The Gemini Live backend is not reachable. Is the plugin enabled?') : null,
         notConfigured
@@ -849,12 +847,13 @@
                 h(Button, { key: 'mute', onClick: () => engine.toggleMute(), variant: 'secondary' }, call.muted ? 'Unmute' : 'Mute'),
                 h(Button, { key: 'end', onClick: () => void engine.stop(), variant: 'destructive' }, 'End call')
               ]
-            : h(Button, { disabled: Boolean(notConfigured), onClick: () => void engine.start({ model, voice, persona }) }, 'Start call')
+            : h(Button, { disabled: Boolean(notConfigured), onClick: () => { setNextModel(GL_MODEL); void engine.start({ model, voice, persona, thinkingLevel: choice.thinkingLevel }) } }, 'Start call')
         ),
         h(
           'div',
           { className: 'glive-pickers' },
-          h(Field, { disabled: live, label: 'Model', onChange: v => setChoice(c => Object.assign({}, c, { model: v })), options: modelOptions, value: model }),
+          h(Field, { disabled: live, label: 'Model', onChange: setNextModel, options: GL_MODELS, value: model }),
+          h(Field, { disabled: live, label: 'Thinking', onChange: v => setChoice(c => ({ ...c, thinkingLevel: v })), options: duplex ? GL_THINKING_OPTIONS.slice(1) : GL_THINKING_OPTIONS, value: live ? call.thinkingLevel : glDepth(model, choice.thinkingLevel) }),
           h(Field, {
             label: 'Voice',
             onChange: v => {
@@ -875,7 +874,7 @@
           })
         ),
         h(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
-        live
+        duplex ? h('div', { className: 'glive-dim glive-small' }, 'Duplex is voice-only. Choose Gemini 4 Live for typed messages and timed stories.') : live
           ? h(
               'form',
               {

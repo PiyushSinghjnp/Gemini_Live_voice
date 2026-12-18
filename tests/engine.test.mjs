@@ -34,7 +34,7 @@ function fakeSocketClass(script) {
     send(text) {
       const frame = JSON.parse(text)
       this.sent.push(frame)
-      if (frame.setup) {
+      if (frame.setup && !script.manualSetup) {
         setTimeout(() => this.serve({ setupComplete: {} }), 1)
       }
       script.onSend && script.onSend(this, frame)
@@ -100,7 +100,7 @@ function fakeGateway() {
   return { calls, emit, rpc, state, onEvent: fn => (listeners.add(fn), () => listeners.delete(fn)) }
 }
 
-function makeEngine({ script = {}, gateway = fakeGateway(), restCalls = [], agentName, voiceApproval, log } = {}) {
+function makeEngine({ script = {}, gateway = fakeGateway(), restCalls = [], agentName, voiceApproval, log, toolRequest, sessionOverride } = {}) {
   const { createGeminiLiveEngine } = loadEngine()
   globalThis.WebSocket = fakeSocketClass(script)
   globalThis.WebSocket.all = []
@@ -114,8 +114,9 @@ function makeEngine({ script = {}, gateway = fakeGateway(), restCalls = [], agen
   const rest = async (path, opts) => {
     restCalls.push({ path, body: opts && opts.body })
     if (path === '/session') {
-      return { agent_name: agentName, voice_approval: voiceApproval, token: `tok${restCalls.length}`, ws_url: 'wss://fake', model: 'gemini-3.8-live', voice: opts.body.voice || 'Puck', persona: opts.body.persona || 'hermes', persona_label: opts.body.persona || 'Hermes', tools }
+      return { agent_name: agentName, voice_approval: voiceApproval, token: `tok${restCalls.length}`, ws_url: 'wss://fake', model: opts.body.model || 'gemini-4-live', thinking_level: opts.body.thinking_level, voice: opts.body.voice || 'Puck', persona: opts.body.persona || 'hermes', persona_label: opts.body.persona || 'Hermes', tools, ...sessionOverride }
     }
+    if (path === '/tool' && toolRequest) return toolRequest(opts.body)
     if (path === '/tool' && opts.body.name === 'run_readonly') {
       return { ok: true, result: { refused: true, layer: 'review', reason: 'That could print secrets.' } }
     }
@@ -162,7 +163,7 @@ test('start: mic + session mint + setup with only the model, and no greeting', a
   const s = t.sockets()[0]
   assert.equal(t.engine.snapshot().phase, 'live')
   assert.match(s.url, /access_token=tok1$/)
-  assert.deepEqual(s.sent[0], { setup: { model: 'models/gemini-3.8-live' } })
+  assert.deepEqual(s.sent[0], { setup: { model: 'models/gemini-4-live' } })
   assert.equal(t.restCalls[0].body.context.chat_title, 'Fix the build')
   assert.equal(s.sent.filter(m => m.realtimeInput && m.realtimeInput.text).length, 0, 'the voice waits for the user')
   await t.engine.stop()
@@ -264,6 +265,172 @@ test('mic frames stream as 16 kHz PCM only while live and unmuted', async () => 
   feed()
   assert.equal(s.sent.filter(f => f.realtimeInput && f.realtimeInput.audio).length, 1)
   await t.engine.stop()
+})
+
+async function micRecoveryFixture(duplex = false, voiceApproval = false) {
+  const Ctx = installBrowserFakes()
+  let hold = false
+  const ready = socket => socket.serve(duplex ? { event_type: 'interaction.connected' } : { setupComplete: {} })
+  const t = makeEngine({
+    voiceApproval,
+    script: { manualSetup: true, onSend(socket, frame) {
+      if (!hold && (frame.setup || frame.event_type === 'interaction.connect')) ready(socket)
+    } },
+    sessionOverride: duplex ? { interaction_id: 'test', expires_at: new Date(Date.now() + 120000).toISOString() } : undefined
+  })
+  await t.engine.start({ model: duplex ? 'gemini-live-duplex-1' : 'gemini-4-live' })
+  const feed = samples => Ctx.mic.onaudioprocess({ inputBuffer: { getChannelData: () => samples } })
+  const audio = () => t.sockets().flatMap(s => s.sent)
+    .map(f => f.realtimeInput?.audio?.data || (f.event_type === 'input.audio.append' && f.data)).filter(Boolean)
+  const drop = async () => {
+    hold = true
+    const prev = t.sockets().at(-1)
+    prev.close(1006)
+    for (let i = 0; i < 150 && (t.sockets().at(-1) === prev || !t.sockets().at(-1).sent.length); i++) await tick(10)
+    assert.equal(t.engine.snapshot().phase, 'reconnecting')
+  }
+  const resume = async () => {
+    ready(t.sockets().at(-1))
+    await tick()
+    assert.equal(t.engine.snapshot().phase, 'live')
+  }
+  return { ...t, feed, audio, drop, resume }
+}
+
+for (const duplex of [false, true]) {
+  test('mic recovery preserves each speech block and pause once in order on ' + (duplex ? 'Duplex' : 'Gemini 4'), async () => {
+    const h = await micRecoveryFixture(duplex)
+    const { glFloatToPcm16 } = loadEngine()
+    const frames = [voiceFrame(.12), voiceFrame(.17), new Float32Array(1024), voiceFrame(.23), voiceFrame(.3)]
+    try {
+      h.feed(frames[0])
+      await h.drop()
+      assert.equal(h.engine.snapshot().micRecovery, 'listening')
+      for (const f of frames.slice(1, 4)) h.feed(f)
+      assert.equal(h.audio().length, 1)
+      await h.resume()
+      assert.equal(h.engine.snapshot().micRecovery, 'sending')
+      h.feed(frames[4])
+      for (let i = 0; i < 100 && h.engine.snapshot().micRecovery; i++) await tick(5)
+      assert.equal(h.engine.snapshot().micRecovery, '')
+      assert.equal(h.engine.snapshot().recentlyConnected, true)
+      assert.deepEqual(h.audio(), frames.map(f => Buffer.from(glFloatToPcm16(f).buffer).toString('base64')))
+    } finally { await h.engine.stop() }
+  })
+}
+
+test('mic recovery clears on mute, stays quiet for silence and stops immediately on hang-up', async () => {
+  const h = await micRecoveryFixture()
+  try {
+    await h.drop()
+    h.feed(voiceFrame())
+    h.engine.setMuted(true)
+    h.feed(voiceFrame())
+    assert.equal(h.engine.snapshot().micRecovery, '')
+    h.engine.setMuted(false)
+    for (let i = 0; i < 500; i++) h.feed(new Float32Array(1024))
+    await h.resume()
+    assert.equal(h.audio().length, 0)
+    await h.drop()
+    for (let i = 0; i < 8; i++) h.feed(voiceFrame())
+    await h.resume()
+    h.engine.setMuted(true)
+    const sent = h.audio().length
+    await tick(100)
+    assert.equal(h.audio().length, sent)
+    assert.ok(sent > 0 && sent < 8)
+    h.engine.setMuted(false)
+    await h.drop()
+    h.feed(voiceFrame())
+    await h.engine.stop()
+    await tick(100)
+    assert.equal(h.audio().length, sent)
+    assert.equal(h.engine.snapshot().micRecovery, '')
+  } finally { await h.engine.stop() }
+})
+
+test('mic recovery drops oversized and expired requests without sending a clipped command', async () => {
+  const h = await micRecoveryFixture()
+  const now = Date.now
+  try {
+    await h.drop()
+    const frame = voiceFrame()
+    for (let i = 0; i < 240; i++) h.feed(frame)
+    assert.equal(h.engine.snapshot().micRecovery, 'full')
+    await h.resume()
+    assert.equal(h.audio().length, 0)
+    assert.equal(h.engine.snapshot().transcript.filter(r => /buffer reached/.test(r.text)).length, 1)
+    await h.drop()
+    h.feed(frame)
+    Date.now = () => now() + 16000
+    await h.resume()
+    assert.equal(h.audio().length, 0)
+  } finally { Date.now = now; await h.engine.stop() }
+})
+
+test('mic recovery resumes from the first unsent frame after a second drop', async () => {
+  const h = await micRecoveryFixture()
+  try {
+    await h.drop()
+    const frames = Array.from({ length: 8 }, (_, i) => voiceFrame(.1 + i * .02))
+    for (const f of frames) h.feed(f)
+    await h.resume()
+    await h.drop()
+    await h.resume()
+    await tick(360)
+    const { glFloatToPcm16 } = loadEngine()
+    assert.deepEqual(h.audio(), frames.map(f => Buffer.from(glFloatToPcm16(f).buffer).toString('base64')))
+  } finally { await h.engine.stop() }
+})
+
+test('mic recovery requires fresh speech before a voice approval', async () => {
+  const h = await micRecoveryFixture(false, true)
+  try {
+    await h.drop()
+    h.feed(voiceFrame())
+    await h.resume()
+    const { syncApproval, state, handleFrame } = h.engine._test
+    state.delegation = { id: 'd1', sessionId: 's1', status: 'working', request: 'test', toolCount: 0 }
+    syncApproval([{ request_id: 'r1', command: 'echo test' }])
+    const say = () => handleFrame({ serverContent: { inputTranscription: { text: 'approve' } } })
+    const replies = () => h.gateway.calls.filter(c => c.method === 'approval.respond')
+    say()
+    await tick(700)
+    assert.equal(replies().length, 0)
+    state.transcript.at(-1).final = true
+    h.feed(voiceFrame())
+    say()
+    await tick(700)
+    assert.equal(replies().length, 1)
+  } finally { await h.engine.stop() }
+})
+
+test('mic recovery on a scheduled rotation prepares one token and honors updated handles', async () => {
+  for (const replace of [false, true]) {
+    installBrowserFakes()
+    const t = makeEngine()
+    try {
+      await t.engine.start({ voice: 'Sulafat', persona: 'concise', thinkingLevel: 'high' })
+      const s = t.sockets()[0]
+      const update = newHandle => s.serve({ sessionResumptionUpdate: { newHandle, resumable: true } })
+      update('handle-first')
+      s.serve({ serverContent: { modelTurn: { parts: [{ inlineData: {
+        mimeType: 'audio/pcm', data: Buffer.alloc(9600).toString('base64')
+      } }] }, turnComplete: true } })
+      s.serve({ goAway: { timeLeft: '20s' } })
+      const sessions = () => t.restCalls.filter(r => r.path === '/session')
+      assert.equal(sessions().length, 2, 'token requested before playback ends')
+      assert.equal(t.sockets().length, 1)
+      if (replace) update('handle-second')
+      await tick(450)
+      assert.equal(sessions().length, replace ? 3 : 2)
+      const last = sessions().at(-1).body
+      assert.equal(last.resume_handle, replace ? 'handle-second' : 'handle-first')
+      assert.deepEqual([last.voice, last.persona, last.thinking_level], ['Sulafat', 'concise', 'high'])
+      assert.equal(t.sockets().length, 2)
+      assert.equal(t.engine.snapshot().phase, 'live')
+    } finally { await t.engine.stop() }
+  }
 })
 
 test('server tools go to the plugin backend; unknown tools answer with an error', async () => {
@@ -572,7 +739,7 @@ test('ordinary requests about keys and env files still reach Hermes', async () =
   await t.engine.stop()
 })
 
-test('a quota close before the first reply retries without Search, then on the fallback model', async () => {
+test('a quota close before the first reply retries once without Search and never downgrades', async () => {
   installBrowserFakes()
   const t = makeEngine()
   await t.engine.start({})
@@ -582,11 +749,11 @@ test('a quota close before the first reply retries without Search, then on the f
   assert.equal(t.sockets().length, 2)
   t.sockets()[1].close(1011, quota)
   await tick(40)
-  assert.equal(t.sockets().length, 3)
-  assert.equal(t.engine.snapshot().phase, 'live')
+  assert.equal(t.sockets().length, 2)
+  assert.equal(t.engine.snapshot().phase, 'error')
   const bodies = t.restCalls.filter(c => c.path === '/session').map(c => c.body)
   assert.equal(bodies[1].no_search, true)
-  assert.equal(bodies[2].model, 'gemini-2.5-flash-native-audio-latest')
+  assert.deepEqual(bodies.map(b => b.model), ['gemini-4-live', 'gemini-4-live'])
   await t.engine.stop()
 })
 
@@ -611,7 +778,7 @@ test('a quota close mid-call ends it with a next step instead of reconnecting', 
   t.sockets()[0].close(1011, 'You exceeded your current quota, please check your plan and billing details.')
   await tick(40)
   assert.equal(t.engine.snapshot().phase, 'error')
-  assert.match(t.engine.snapshot().error, /out of quota.*another Live model/)
+  assert.match(t.engine.snapshot().error, /out of quota.*Gemini 4 Live/)
   assert.equal(t.sockets().length, 1, 'no reconnect attempt')
 })
 
@@ -748,7 +915,8 @@ test('an approval is spoken and only the user can answer it', async () => {
   assert.ok(state.delegation.approval, 'a hedged answer does nothing')
   say(' ')
   state.modelSpeaking = true
-  state.transcript.push({ id: 'x', role: 'user', text: 'approve', ts: 0, final: true })
+  state.transcript.at(-1).final = true
+  say('approve')
   t.engine._test.listenForApproval()
   await new Promise(r => setTimeout(r, 900))
   assert.ok(state.delegation.approval, 'nothing counts while the voice is speaking')
@@ -759,6 +927,33 @@ test('an approval is spoken and only the user can answer it', async () => {
   assert.equal(state.delegation.approval, null, 'the voice replying first does not lose the answer')
   assert.deepEqual(gateway.calls.filter(c => c.method === 'approval.respond').map(c => c.params.choice), ['once'])
   await t.engine.stop()
+})
+
+test('voice decisions survive transcript eviction and ignore pre-request speech', async () => {
+  for (const [word, choice] of [['approve', 'once'], ['deny', 'deny']]) {
+    const gateway = fakeGateway()
+    const Ctx = installBrowserFakes()
+    const t = makeEngine({ gateway, voiceApproval: true })
+    try {
+      await t.engine.start({})
+      const { state, handleFrame, syncApproval, listenForApproval } = t.engine._test
+      state.delegation = { id: 'd1', sessionId: 's1', status: 'working', request: 'test', toolCount: 0 }
+      const say = text => handleFrame({ serverContent: { inputTranscription: { text } } })
+      const replies = () => gateway.calls.filter(c => c.method === 'approval.respond').map(c => c.params.choice)
+      for (let i = 0; i < 240; i++) state.transcript.push({ id: 'old' + i, role: 'assistant', text: 'history', final: true })
+      Ctx.mic.onaudioprocess({ inputBuffer: { getChannelData: () => voiceFrame() } })
+      say('approve')
+      state.transcript.at(-1).final = true
+      syncApproval([{ request_id: 'a1', command: 'echo test' }])
+      listenForApproval()
+      await tick(700)
+      assert.deepEqual(replies(), [])
+      say(word)
+      await tick(700)
+      assert.equal(state.transcript.length, 240)
+      assert.deepEqual(replies(), [choice])
+    } finally { await t.engine.stop() }
+  }
 })
 
 test('with AirPods Approvals, the voice offers nod or shake and hears a gesture answer', async () => {
@@ -1664,7 +1859,7 @@ test('reconnect clears a stale resumeHandle and falls back to carry_over', async
     rest: async (path, opts) => {
       restCalls.push({ path, body: opts && opts.body })
       if (path === '/session') {
-        return { token: `tok${restCalls.length}`, ws_url: 'wss://fake', model: 'gemini-3.8-live', voice: 'Puck', persona: 'hermes', persona_label: 'Hermes', tools: [] }
+        return { token: `tok${restCalls.length}`, ws_url: 'wss://fake', model: opts.body.model || 'gemini-4-live', thinking_level: opts.body.thinking_level, voice: 'Puck', persona: 'hermes', persona_label: 'Hermes', tools: [] }
       }
       throw new Error(path)
     },
@@ -2201,6 +2396,56 @@ test('dashboard isolates gateway requests by socket and times out a stalled conn
   rpc.close()
 })
 
+test('thread lists start together, merge out of order and replace bot rows', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  const rpc = gateway.rpc
+  const pending = new Map()
+  let hold = true
+  gateway.rpc = (method, params) => hold
+    ? new Promise(resolve => pending.set(method, () => resolve(rpc(method, params))))
+    : rpc(method, params)
+  const { engine } = makeEngine({ gateway })
+  try {
+    const request = engine.refreshThreads({ scope: 'all' })
+    await tick()
+    assert.deepEqual([...pending.keys()].sort(), ['profiles.list', 'session.active_list', 'session.list'])
+    pending.get('session.list')()
+    pending.get('profiles.list')()
+    await tick()
+    assert.equal(engine.snapshot().threads.length, 0)
+    pending.get('session.active_list')()
+    const rows = await request
+    assert.deepEqual(rows.recent.map(r => r.storedId), ['stored-2'])
+    assert.equal(rows.bots.length, 1)
+    hold = false
+    for (let i = 0; i < 3; i++) await engine.refreshThreads({ scope: 'bots' })
+    assert.equal(engine.snapshot().threads.length, rows.all.length)
+    assert.equal(gateway.calls.filter(c => c.method === 'session.active_list').length, 1)
+  } finally { await engine.stop() }
+})
+
+test('optional list failures preserve active threads and active failures propagate', async () => {
+  installBrowserFakes()
+  const gateway = fakeGateway()
+  const rpc = gateway.rpc
+  let failActive = false
+  gateway.rpc = (method, params) => {
+    if (method === 'session.list') throw new Error('history unavailable')
+    if (method === 'profiles.list') return Promise.reject(new Error('profiles unavailable'))
+    if (failActive) return Promise.reject(new Error('active unavailable'))
+    return rpc(method, params)
+  }
+  const { engine } = makeEngine({ gateway })
+  try {
+    const { all, botsError } = await engine.refreshThreads()
+    assert.deepEqual(all.map(row => row.id), ['live-1'])
+    assert.match(botsError, /profiles unavailable/)
+    failActive = true
+    await assert.rejects(engine.refreshThreads(), /active unavailable/)
+  } finally { await engine.stop() }
+})
+
 test('a full refresh forgets removed threads', async () => {
   installBrowserFakes()
   const t = makeEngine()
@@ -2308,6 +2553,27 @@ test('long streamed repeats get one correction, intentional readings and short r
   }
 })
 
+test('timed stories distinguish negative repeat instructions from intentional repeats', async () => {
+  const passage = 'The old farmer climbed a tall mountain looking for his lost sheep that had run away from the barn.'
+  for (const [instruction, protect] of [
+    ['Do not repeat the same scene again.', true],
+    ['Please don’t repeat anything again.', true],
+    ['Repeat the same scene again.', false]
+  ]) {
+    const h = await storyHarness()
+    try {
+      h.say('Tell me a 15-minute story. ' + instruction)
+      h.speak(40, passage)
+      await tick(500)
+      h.speak(40, passage)
+      await tick(500)
+      const rows = h.t.engine.snapshot().transcript.filter(r => r.role === 'assistant')
+      assert.equal(rows.length, protect ? 1 : 2, instruction)
+      assert.equal(h.cues().some(text => text.includes('already been told')), protect, instruction)
+    } finally { await h.t.engine.stop() }
+  }
+})
+
 test('timed rotation overlaps buffered speech, and automatic resumption cancels the extra prompt', async () => {
   installBrowserFakes()
   const t=makeEngine()
@@ -2356,6 +2622,757 @@ test('15 minute live replay: finish fragments and accept one complete finale at 
     await tick(710)
     assert.match(h.cues().at(-1), /Complete the unfinished sentence.*23 seconds remaining/)
   } finally { await h.t.engine.stop() }
+})
+
+test('High reaches the session when Gemini 4 Live comes from the profile default', async () => {
+  installBrowserFakes()
+  const t = makeEngine({ sessionOverride: { model: 'gemini-4-live' } })
+  try {
+    await t.engine.start({ thinkingLevel: 'high' })
+    const request = t.restCalls.find(c => c.path === '/session').body
+    assert.equal(request.model, 'gemini-4-live')
+    assert.equal(request.thinking_level, 'high')
+    assert.equal(t.engine.snapshot().thinkingLevel, 'high')
+    assert.equal(t.engine.snapshot().phase, 'live')
+  } finally { await t.engine.stop() }
+})
+
+test('an outdated backend cannot silently start a Fast call when High was selected', async () => {
+  for (const level of [undefined, 'minimal']) {
+    installBrowserFakes()
+    const t = makeEngine({ sessionOverride: { thinking_level: level } })
+    try {
+      await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'high' })
+      assert.equal(t.sockets().length, 0)
+      assert.equal(t.engine.snapshot().phase, 'error')
+      assert.match(t.engine.snapshot().error, /Restart the Hermes backend/)
+      await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'minimal' })
+      assert.equal(t.engine.snapshot().phase, 'live')
+    } finally { await t.engine.stop() }
+  }
+})
+
+test('Gemini 4 progress keeps a tool-triggered swap pending until IDLE and preserves depth', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'high' })
+    const s = t.sockets()[0]
+    assert.equal(t.restCalls.find(c => c.path === '/session').body.thinking_level, 'high')
+    await call(s, 'switch_persona', { persona: 'coach' })
+    s.serve({ serverContent: { turnComplete: true, interactionStatus: 'IN_PROGRESS' } })
+    await tick(400)
+    assert.equal(t.engine.snapshot().thinking, true)
+    assert.equal(t.sockets().length, 1)
+    s.serve({ serverContent: { turnComplete: true, interactionStatus: 'IDLE' } })
+    await tick(400)
+    assert.equal(t.engine.snapshot().thinking, false)
+    assert.equal(t.engine.snapshot().persona, 'coach')
+    assert.equal(t.restCalls.filter(c => c.path === '/session').at(-1).body.thinking_level, 'high')
+  } finally { await t.engine.stop() }
+})
+
+test('Gemini 4 preserves depth across rotation without replaying a progress message', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'medium' })
+    const first = t.sockets()[0]
+    first.serve({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-rotation' } })
+    first.serve({ serverContent: { outputTranscription: { text: 'Let me check.' }, interactionStatus: 'IN_PROGRESS' } })
+    first.close(1011)
+    await tick(1500)
+    const latest = t.restCalls.filter(c => c.path === '/session').at(-1)
+    assert.equal(latest.body.resume_handle, 'handle-rotation')
+    assert.equal(latest.body.thinking_level, 'medium')
+    const next = t.sockets()[1]
+    assert.equal(next.sent.some(f => f.realtimeInput?.text), false)
+    next.serve({ serverContent: { interactionStatus: 'IN_PROGRESS', turnComplete: true } })
+    assert.equal(t.engine.snapshot().thinking, true)
+    next.serve({ serverContent: { interrupted: true } })
+    assert.equal(t.engine.snapshot().thinking, false)
+  } finally { await t.engine.stop() }
+})
+
+for (const action of ['notice', 'change_voice', 'switch_persona']) {
+  test('a stalled Gemini 4 interaction recovers with a pending ' + action, async () => {
+    installBrowserFakes()
+    const t = makeEngine()
+    const clock = Date.now
+    try {
+      await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'medium' })
+      const first = t.sockets()[0]
+      if (action === 'notice') t.engine._test.queueNotice('Finished the test task')
+      else await call(first, action, action === 'change_voice' ? { voice: 'Kore' } : { persona: 'coach' })
+      first.serve({ serverContent: { turnComplete: true, interactionStatus: 'IN_PROGRESS' } })
+      Date.now = () => clock() + 80000
+      t.engine._test.checkCallHealth()
+      assert.equal(t.engine.snapshot().phase, 'live')
+      assert.equal(t.engine.snapshot().thinking, true)
+      Date.now = () => clock() + 95000
+      t.engine._test.checkCallHealth()
+      await tick(700)
+      assert.equal(t.sockets().length, 2)
+      assert.equal(t.engine.snapshot().thinking, false)
+      assert.equal(t.engine.snapshot().thinkingLevel, 'medium')
+      if (action === 'notice') {
+        assert.equal(t.sockets()[1].sent.filter(f => f.realtimeInput?.text?.includes('Finished the test task')).length, 1)
+      } else if (action === 'change_voice') assert.equal(t.engine.snapshot().voice, 'Kore')
+      else assert.equal(t.engine.snapshot().persona, 'coach')
+    } finally { Date.now = clock; await t.engine.stop() }
+  })
+}
+
+test('a pre-audio quota retry clears Gemini 4 progress and the old handle without changing model or depth', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'high' })
+    const s = t.sockets()[0]
+    s.serve({ sessionResumptionUpdate: { resumable: true, newHandle: 'expired-handle' } })
+    s.serve({ serverContent: { interactionStatus: 'IN_PROGRESS', turnComplete: true } })
+    s.close(1011, 'quota exceeded')
+    await tick(100)
+    assert.equal(t.engine.snapshot().thinking, false)
+    assert.equal(t.engine.snapshot().thinkingLevel, 'high')
+    assert.equal(t.engine.snapshot().model, 'gemini-4-live')
+    const retry = t.sockets()[1]
+    retry.serve({ serverContent: { outputTranscription: { text: 'Welcome' }, turnComplete: true } })
+    assert.equal(t.engine.snapshot().transcript.at(-1).final, true)
+    retry.serve({ goAway: { timeLeft: '10s' } })
+    await tick(400)
+    assert.equal(t.restCalls.filter(c => c.path === '/session').at(-1).body.resume_handle, '')
+  } finally { await t.engine.stop() }
+})
+
+for (const resume of [true, false]) {
+  test('late tool results ' + (resume ? 'survive a real resume' : 'stay out of a fresh voice session'), async () => {
+    installBrowserFakes()
+    let finish
+    const t = makeEngine({ toolRequest: () => new Promise(resolve => { finish = resolve }) })
+    try {
+      await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'medium' })
+      const first = t.sockets()[0]
+      first.serve({ sessionResumptionUpdate: { resumable: true, newHandle: 'test-session' } })
+      first.serve({ toolCall: { functionCalls: [{ id: 'prior', name: 'recall_memory', args: {} }] } })
+      if (resume) first.close(1011)
+      else t.engine.switchVoice('Kore')
+      await tick(500)
+      assert.equal(t.sockets().length, 2)
+      const next = t.sockets()[1]
+      finish({ ok: true, result: { builtin: ['turquoise'] } })
+      await tick(20)
+      const responses = next.sent.flatMap(f => f.toolResponse?.functionResponses || [])
+      assert.deepEqual(responses.map(r => r.id), resume ? ['prior'] : [])
+      assert.equal(t.engine.snapshot().activity.some(a => a.status === 'running'), false)
+    } finally { await t.engine.stop() }
+  })
+}
+
+function serveSpeech(socket, text, status) {
+  socket.serve({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AAAAAA==' } }] },
+    outputTranscription: { text }
+  } })
+  if (status) socket.serve({ serverContent: { turnComplete: true, interactionStatus: status } })
+}
+
+test('Low thinking redirects a mistaken greeting lookup once and leaves work requests alone', async () => {
+  for (const [request, count] of [["Hey Hermes. What's going on?", 1], ["Hey Hermes, what's going on with my threads?", 0]]) {
+    const Ctx = installBrowserFakes()
+    const t = makeEngine()
+    try {
+      await t.engine.start({ thinkingLevel: 'low' })
+      const s = t.sockets()[0]
+      for (const text of [request.slice(0, 5), request.slice(5)]) s.serve({ serverContent: { inputTranscription: { text } } })
+      serveSpeech(s, 'Let me check on the status of your active threads.', 'IN_PROGRESS')
+      serveSpeech(s, 'Let me check again.', 'IN_PROGRESS')
+      const prompts = s.sent.filter(f => f.realtimeInput?.text)
+      assert.equal(prompts.length, count)
+      if (count) assert.match(prompts[0].realtimeInput.text, /casual greeting/)
+      assert.equal(Ctx.instances[0].played.length, 0)
+      serveSpeech(s, count ? 'Hey there!' : 'No running tasks.', 'IDLE')
+      assert.equal(Ctx.instances[0].played.length, 1)
+      assert.equal(t.engine.snapshot().thinking, false)
+    } finally { await t.engine.stop() }
+  }
+})
+
+test('format-only replies to split factual questions recover once without playing the acknowledgement', async () => {
+  for (const thinkingLevel of ['minimal', 'medium', 'high']) {
+    const Ctx = installBrowserFakes()
+    const t = makeEngine()
+    try {
+      await t.engine.start({ thinkingLevel })
+      const s = t.sockets()[0]
+      const frame = serverContent => s.serve({ serverContent })
+      const say = text => frame({ inputTranscription: { text } })
+      const prompts = () => s.sent.filter(f => f.realtimeInput?.text)
+      say('What is the capital of India?')
+      frame({ modelTurn: { parts: [] }, turnComplete: true })
+      say('Please answer in one')
+      say(' short sentence.')
+      serveSpeech(s, 'I will answer in one short')
+      serveSpeech(s, ' sentence going forward.', 'IDLE')
+      assert.equal(Ctx.instances[0].played.length, 0)
+      assert.equal(prompts().length, 1)
+      assert.match(prompts()[0].realtimeInput.text, /What is the capital of India\?/)
+      serveSpeech(s, 'New Delhi.', 'IDLE')
+      assert.equal(Ctx.instances[0].played.length, 1)
+      assert.deepEqual(t.engine.snapshot().transcript.map(r => r.text),
+        ['What is the capital of India?', 'Please answer in one short sentence.', 'New Delhi.'])
+      say('What is the capital of India?')
+      frame({ modelTurn: { parts: [] }, turnComplete: true })
+      say('Please answer in one short sentence.')
+      serveSpeech(s, 'Understood, I will keep all future answers concise and framed in one short sentence.', 'IDLE')
+      assert.equal(prompts().length, 2)
+      assert.equal(Ctx.instances[0].played.length, 1)
+      serveSpeech(s, 'New Delhi is the capital of India.', 'IDLE')
+      assert.equal(Ctx.instances[0].played.length, 2)
+      say('What is the capital of France? Answer in one sentence.')
+      serveSpeech(s, 'Understood.', 'IDLE')
+      serveSpeech(s, 'Understood.', 'IDLE')
+      assert.equal(prompts().length, 3, 'never loop on a second acknowledgement')
+    } finally { await t.engine.stop() }
+  }
+})
+
+test('format preferences never repeat answered questions, actions or interrupted turns', async () => {
+  const Ctx = installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({})
+    const s = t.sockets()[0]
+    const say = text => s.serve({ serverContent: { inputTranscription: { text } } })
+    say('What is the capital of India?')
+    serveSpeech(s, 'New Delhi.', 'IDLE')
+    say('Please answer in one short sentence.')
+    serveSpeech(s, 'Understood.', 'IDLE')
+    say('Send the report to Sam. Answer in one sentence.')
+    serveSpeech(s, 'Okay.', 'IDLE')
+    say('What is my balance? Please answer in one sentence.')
+    serveSpeech(s, 'Okay.', 'IDLE')
+    say('What is the capital of Japan? Answer in one sentence.')
+    serveSpeech(s, 'Sure. Tokyo.', 'IDLE')
+    assert.equal(Ctx.instances[0].played.length, 5)
+    say('What is the capital of Italy? Answer in one sentence.')
+    serveSpeech(s, 'Okay.')
+    s.serve({ serverContent: { interrupted: true, turnComplete: true } })
+    assert.equal(Ctx.instances[0].played.length, 5)
+    assert.ok(!s.sent.some(f => f.realtimeInput?.text))
+  } finally { await t.engine.stop() }
+})
+
+test('only the final Thinking answer reaches playback and the transcript, including after an explicit repeat', async () => {
+  const Ctx = installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'medium' })
+    const s = t.sockets()[0]
+    t.engine.sendText('What is eleven plus twelve?')
+    serveSpeech(s, 'The sum is 23.', 'IN_PROGRESS')
+    serveSpeech(s, 'I am still working on the exact calculation.', 'IN_PROGRESS')
+    assert.equal(Ctx.instances[0].played.length, 0)
+    serveSpeech(s, 'The answer is 23.', 'IDLE')
+    assert.equal(Ctx.instances[0].played.length, 1)
+    t.engine.sendText('Please repeat that')
+    serveSpeech(s, 'The answer is 23.', 'IDLE')
+    assert.equal(Ctx.instances[0].played.length, 2)
+    assert.deepEqual(t.engine.snapshot().transcript.filter(r => r.role === 'assistant').map(r => r.text),
+      ['The answer is 23.', 'The answer is 23.'])
+  } finally { await t.engine.stop() }
+})
+
+test('Thinking drops interrupted audio and keeps timed narration streaming', async () => {
+  const Ctx = installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'high' })
+    const s = t.sockets()[0]
+    serveSpeech(s, 'This was interrupted')
+    s.serve({ serverContent: { interrupted: true, turnComplete: true } })
+    assert.equal(Ctx.instances[0].played.length, 0)
+    t.engine.sendText('Tell me a 15 minute story')
+    serveSpeech(s, 'Chapter one.')
+    assert.equal(Ctx.instances[0].played.length, 1)
+    assert.equal(t.engine.snapshot().transcript.at(-1).text, 'Chapter one.')
+  } finally { await t.engine.stop() }
+})
+
+const memoryQuestion = 'Please use the recall memory tool to look up the test color.'
+for (const outcome of ['timeout', 'failure']) {
+  test('missing Thinking lookup recovers once with a restricted Fast retry after ' + outcome, async () => {
+    installBrowserFakes()
+    const t = makeEngine()
+    const clock = Date.now
+    try {
+      await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'medium' })
+      const first = t.sockets()[0]
+      first.serve({ serverContent: { inputTranscription: { text: memoryQuestion } } })
+      serveSpeech(first, 'I will look into your saved memories.', 'IN_PROGRESS')
+      first.serve({ serverContent: { inputTranscription: { text: 'What color is saved in my memory?' } } })
+      serveSpeech(first, 'I am still checking.', 'IN_PROGRESS')
+      if (outcome === 'timeout') {
+        Date.now = () => clock() + 12000
+        t.engine._test.checkCallHealth()
+      } else serveSpeech(first, 'I am having trouble connecting to your saved memories.', 'IDLE')
+      await tick(300)
+      const fast = t.sockets()[1]
+      assert.equal(t.engine.snapshot().thinkingLevel, 'minimal')
+      assert.equal(fast.sent.filter(f => f.realtimeInput?.text?.includes('test color')).length, 1)
+      assert.ok((await call(fast, 'ask_hermes', { request: 'send a message' })).error)
+      await call(fast, 'recall_memory', { query: 'other data' })
+      assert.ok((await call(fast, 'recall_memory', { query: 'test color' })).error)
+      const requests = t.restCalls.filter(c => c.path === '/tool')
+      assert.deepEqual(requests.map(c => c.body.args.query), ['test color'])
+      serveSpeech(fast, 'Turquoise.', 'IDLE')
+      assert.equal(t.engine.snapshot().transcript.at(-1).text, 'Turquoise.')
+      assert.ok((await call(fast, 'recall_memory', { query: 'late duplicate' })).error)
+      t.engine.sendText('Check my saved drink preference')
+      assert.ok((await call(fast, 'recall_memory', { query: 'drink' })).builtin)
+      assert.equal(t.sockets().length, 2)
+    } finally { Date.now = clock; await t.engine.stop() }
+  })
+}
+
+test('a successful native memory call never triggers a Fast retry', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'low' })
+    const s = t.sockets()[0]
+    t.engine.sendText(memoryQuestion)
+    serveSpeech(s, 'Checking memory.', 'IN_PROGRESS')
+    await call(s, 'recall_memory', { query: 'test color' })
+    serveSpeech(s, 'I cannot find that color.', 'IDLE')
+    await tick(100)
+    assert.equal(t.engine.snapshot().thinkingLevel, 'low')
+    assert.equal(t.sockets().length, 1)
+    assert.equal(t.restCalls.filter(c => c.path === '/tool').length, 1)
+  } finally { await t.engine.stop() }
+})
+
+test('failed action requests switch to Fast without replaying the action', async () => {
+  installBrowserFakes()
+  const t = makeEngine()
+  try {
+    await t.engine.start({ model: 'gemini-4-live', thinkingLevel: 'high' })
+    const s = t.sockets()[0]
+    t.engine.sendText(memoryQuestion + ' Then send the result to the other thread.')
+    serveSpeech(s, 'I am checking your memory.', 'IN_PROGRESS')
+    serveSpeech(s, 'I cannot access the tool.', 'IDLE')
+    await tick(200)
+    assert.equal(t.engine.snapshot().thinkingLevel, 'minimal')
+    assert.equal(t.sockets()[1].sent.some(f => f.realtimeInput?.text), false)
+    assert.equal(t.restCalls.filter(c => c.path === '/tool').length, 0)
+    assert.match(t.engine.snapshot().transcript.at(-1).text, /repeat your request/)
+  } finally { await t.engine.stop() }
+})
+
+test('a stale picker cannot select a legacy model and a mismatched token never connects', async () => {
+  installBrowserFakes()
+  const t = makeEngine({ sessionOverride: { model: 'gemini-3.8-live' } })
+  try {
+    await t.engine.start({ model: 'gemini-3.8-live', thinkingLevel: 'high' })
+    assert.equal(t.restCalls.find(c => c.path === '/session').body.model, 'gemini-4-live')
+    assert.equal(t.sockets().length, 0)
+    assert.match(t.engine.snapshot().error, /did not confirm Gemini 4 Live/)
+  } finally { await t.engine.stop() }
+})
+
+test('desktop agent navigation keeps audio alive and scopes tools and reconnects to the caller', async () => {
+  installBrowserFakes()
+  globalThis.WebSocket = fakeSocketClass({})
+  WebSocket.all = []
+  function atom(value) {
+    const listeners = new Set()
+    return {
+      get: () => value,
+      set(next) { value = next; listeners.forEach(fn => fn(next)) },
+      listen(fn) { listeners.add(fn); return () => listeners.delete(fn) }
+    }
+  }
+  const profile = atom('one')
+  const connectionId = atom('local')
+  const requests = []
+  const gateway = fakeGateway()
+  const host = {
+    state: { profile, focusedSessionOwner: atom(null), focusedSessionProfile: profile, connectionId, focusedSessionId: atom('live-1'), focusedStoredSessionId: atom('stored-1') },
+    request(...args) { requests.push([profile.get(), args[0]]); return gateway.rpc(...args) }
+  }
+  const events = {}
+  const dispose = []
+  const ctx = {
+    onDispose: fn => dispose.push(fn),
+    addEventListener() {}, registerMany() {},
+    onEvent(name, fn) { if (name === '*') return gateway.onEvent(fn); events[name] = fn },
+    async rest(path, opts) {
+      requests.push([profile.get(), path])
+      if (path === '/status') return { ok: true, configured: true }
+      if (path === '/session') return {
+        token: 'tok', ws_url: 'wss://fake', model: opts.body.model, thinking_level: opts.body.thinking_level,
+        tools: [{ name: 'recall_memory', where: 'server' }]
+      }
+      return { ok: true, result: {} }
+    }
+  }
+  const sdk = {
+    atom, host, haptic() {}, COMPOSER_AREAS: {}, STATUSBAR_AREAS: {}, ROUTES_AREA: '', SIDEBAR_NAV_AREA: '', PALETTE_AREA: '',
+    window: { dispatchEvent() {} }, document: { getElementById: () => ({ remove() {} }) },
+    ...loadEngine()
+  }
+  const source = readFileSync(new URL('../src/desktop.js', import.meta.url), 'utf8')
+  const body = source.slice(source.indexOf('const PLUGIN_ID')).replace('export default', 'const plugin =')
+  const desktop = new Function(...Object.keys(sdk), body + '\nreturn {plugin, startCall, endCall, $call}')(...Object.values(sdk))
+  desktop.plugin.register(ctx)
+  const view = () => desktop.$call.get()
+  try {
+    await desktop.startCall()
+    assert.equal(view().phase, 'live')
+    const socket = WebSocket.all[0]
+    host.state.focusedSessionOwner.set({ connectionId: 'remote', profile: 'one' })
+    assert.equal(view().away, 'one')
+    host.state.focusedSessionOwner.set(null)
+    assert.equal(view().away, undefined)
+    profile.set('two')
+    events['profile.changed']()
+    events['connection.changed']()
+    await desktop.startCall()
+    assert.equal(view().away, 'one')
+    assert.equal(view().phase, 'live')
+    assert.equal(socket.readyState, 1)
+    assert.equal(WebSocket.all.length, 1)
+    await call(socket, 'recall_memory', { query: 'tea' })
+    assert.ok(!requests.some(([p]) => p === 'two'))
+    profile.set('one')
+    await call(socket, 'recall_memory', { query: 'tea' })
+    assert.ok(requests.some(([,path]) => path === '/tool'))
+    profile.set('two')
+    socket.close(1011)
+    await tick(60)
+    assert.equal(view().phase, 'reconnecting')
+    assert.ok(!requests.some(([p]) => p === 'two'))
+    profile.set('one')
+    for (let i = 0; i < 100 && view().phase !== 'live'; i++) await tick(10)
+    assert.equal(view().phase, 'live')
+    assert.equal(WebSocket.all.length, 2)
+    profile.set('two')
+    desktop.endCall()
+    await tick()
+    assert.equal(view(), null)
+    await desktop.startCall()
+    assert.equal(view().phase, 'live')
+    assert.ok(requests.some(([p,path]) => p === 'two' && path === '/session'))
+    desktop.endCall()
+    await tick()
+    const starting = desktop.startCall()
+    profile.set('one')
+    await tick()
+    assert.equal(view().phase, 'connecting')
+    assert.equal(view().away, 'two')
+    profile.set('two')
+    await starting
+    assert.equal(view().phase, 'live')
+    connectionId.set('other')
+    assert.equal(view(), null)
+    assert.equal(WebSocket.all.at(-1).readyState, 3)
+  } finally {
+    dispose.forEach(fn => fn())
+  }
+})
+
+test('Hindi story restart keeps duration and cuts replayed speech across chunks and rotations', async () => {
+  const h = await storyHarness()
+  const passage = 'शून्य में तैरती हुई धूल के कण मानो स्थिर हो गए थे। उस क्षण में एक तीव्र ऊर्जा का संचार हुआ। मानव नेता के हाथ में थमा एक प्राचीन उपकरण सक्रिय हो उठा।'
+  try {
+    h.say('Narrate a 15-minute story. Do not repeat.')
+    h.speak(4, 'A false start.')
+    h.say('You are going in the middle. If anyone said to narrate a story, you will start it from the start.')
+    h.speak(40, passage)
+    await tick(500)
+    assert.match(h.cues().at(-1), /860 seconds remaining/)
+    const socket = h.socket()
+    const frame = text => socket.serve({ serverContent: { modelTurn: { parts: [] }, outputTranscription: { text } } })
+    for (const chunk of passage.match(/.{1,7}/gu)) frame(chunk)
+    frame('The rest of the duplicate should stay silent.')
+    socket.serve({ serverContent: { turnComplete: true } })
+    await tick(500)
+    const transcript = () => h.t.engine.snapshot().transcript.map(row => row.text).join(' ')
+    assert.equal(transcript().split('शून्य').length, 2)
+    assert.doesNotMatch(transcript(), /stay silent/)
+    assert.equal(socket.sent.filter(f => f.realtimeInput?.text?.includes('already been told')).length, 1)
+    assert.equal(h.cues().length, 1)
+    h.speak(20, 'एक नये यात्री ने शहर का दरवाजा खोला।')
+    socket.close(1011)
+    await tick(350)
+    assert.notEqual(h.socket(), socket)
+    h.speak(20, passage.replace('थमा', 'thama'))
+    await tick(500)
+    assert.equal(transcript().split('शून्य').length, 2)
+    assert.match(h.cues().at(-1), /already been told/)
+    h.speak(20, passage)
+    await tick(500)
+    assert.match(h.cues().at(-1), /Jump ahead/)
+    h.speak(20, passage)
+    await tick(500)
+    assert.match(transcript(), /Narration paused because/)
+    assert.equal(transcript().split('शून्य').length, 2)
+    assert.equal(h.t.engine.snapshot().phase, 'live')
+    h.say('Stop')
+    h.speak(1, 'Stopped.')
+    assert.match(transcript(), /Stopped/)
+  } finally { await h.t.engine.stop() }
+})
+
+test('timed replay stops queued audio and drops subsequent PCM only until the next turn', async () => {
+  const Ctx = installBrowserFakes()
+  const t = makeEngine()
+  await t.engine.start({})
+  try {
+    const socket = t.sockets()[0]
+    const text = 'The morning light fell across an empty field as the children opened their maps and found a hidden river beside the old tower.'
+    const audio = { parts: [{ inlineData: { mimeType: 'audio/pcm', data: Buffer.alloc(4800).toString('base64') } }] }
+    const serve = serverContent => socket.serve({ serverContent })
+    t.engine.sendText('Tell a 15 minute story')
+    serve({ modelTurn: audio, outputTranscription: { text }, turnComplete: true })
+    await tick(350)
+    serve({ modelTurn: audio, outputTranscription: { text } })
+    assert.equal(t.engine.snapshot().modelSpeaking, false)
+    const played = () => Ctx.instances.reduce((sum, ctx) => sum + ctx.played.length, 0)
+    const count = played()
+    serve({ modelTurn: audio, turnComplete: true })
+    assert.equal(played(), count)
+    serve({ modelTurn: audio, outputTranscription: { text: 'Beyond the river, a bell rang.' }, turnComplete: true })
+    assert.equal(played(), count + 1)
+  } finally { await t.engine.stop() }
+})
+
+test('Duplex opt-in streams overlapping speech, mutes safely, reconnects and falls back once on quota', async () => {
+  const Ctx = installBrowserFakes()
+  const restCalls = []
+  const model = 'gemini-live-duplex-1'
+  const t = makeEngine({ restCalls, sessionOverride: { interaction_id: 'test-id', expires_at: new Date(Date.now()+60000).toISOString() },
+    script: { onSend(socket, frame) {
+      if (frame.event_type === 'interaction.connect') socket.serve({ event_type: 'interaction.connected' })
+    } } })
+  try {
+    await t.engine.start({ model, voice: 'Kore' })
+    const s = t.sockets()[0]
+    assert.equal(t.engine.snapshot().thinkingLevel, 'medium')
+    assert.equal(s.sent[0].id, 'test-id')
+    assert.match(s.url, /auth_token=/)
+    assert.equal(t.engine.sendText('unsupported'), false)
+    for (const source of ['user', 'model']) {
+      s.serve({ event_type: 'output.transcript.start', transcript_id: source, source })
+      s.serve({ event_type: 'output.transcript.delta', transcript_id: source, text: 'scratch', transcription_type: 'interim' })
+      s.serve({ event_type: 'output.transcript.delta', transcript_id: source, text: source })
+    }
+    s.serve({ event_type: 'output.transcript.delta', transcript_id: 'user', text: ' again' })
+    assert.deepEqual(t.engine.snapshot().transcript.map(r => r.text), ['user again', 'model'])
+    s.serve({ event_type: 'output.audio.append', data: 'AAA=' })
+    assert.ok(Ctx.instances.every(ctx => !ctx.played.length))
+    s.serve({ event_type: 'output.audio.append', data: 'AEI=' })
+    assert.ok(Ctx.instances.some(ctx => ctx.played.length))
+    t.engine.toggleMute()
+    await tick(450)
+    const pcm = s.sent.find(f => f.event_type === 'input.audio.append')
+    assert.ok(pcm && Buffer.from(pcm.data, 'base64').every(x => x === 0))
+    s.serve({ event_type: 'function_call', call_id: 'q', name: 'recall_memory', arguments: { query: 'tea' } })
+    await tick()
+    assert.ok(s.sent.some(f => f.event_type === 'function_result' && f.call_id === 'q'))
+    s.serve({ event_type: 'interaction.requires_reconnection' })
+    await tick(60)
+    const resumed = t.sockets()[1]
+    assert.equal(resumed.sent[0].id, 'test-id')
+    resumed.serve({ event_type: 'error', error: { code: 'RESOURCE_EXHAUSTED' } })
+    await tick(60)
+    assert.equal(t.engine.snapshot().phase, 'live')
+    assert.equal(t.engine.snapshot().model, 'gemini-4-live')
+    assert.equal(t.engine.snapshot().muted, true)
+    const sessions = restCalls.filter(c => c.path === '/session').map(c => c.body)
+    assert.deepEqual(sessions.map(c => c.model), [model, 'gemini-4-live'])
+    assert.match(sessions[1].context.carry_over, /user again/)
+    assert.equal(sessions[1].resume_handle, '')
+    assert.equal(t.sockets()[2].sent.length, 1)
+    await t.engine.stop()
+    await t.engine.start({})
+    assert.equal(t.engine.snapshot().model, 'gemini-4-live')
+  } finally { await t.engine.stop() }
+})
+
+test('Duplex setup quota falls back without changing High or exposing a legacy session handle', async () => {
+  installBrowserFakes()
+  const t = makeEngine({ sessionOverride: { interaction_id: 'test' }, script: { onSend(socket, frame) {
+    if (frame.event_type === 'interaction.connect') socket.serve({ event_type: 'error', error: { code: 429 } })
+  } } })
+  try {
+    await t.engine.start({ model: 'gemini-live-duplex-1', thinkingLevel: 'high' })
+    assert.equal(t.engine.snapshot().model, 'gemini-4-live')
+    assert.equal(t.engine.snapshot().thinkingLevel, 'high')
+    assert.equal(t.sockets().length, 2)
+  } finally { await t.engine.stop() }
+})
+
+for (const quota of [false, true]) {
+  test('Duplex tool finishes during ' + (quota ? 'quota fallback' : 'a reconnect'), async () => {
+    installBrowserFakes()
+    let finish
+    let runs = 0
+    const t = makeEngine({
+      sessionOverride: { interaction_id: 'duplex-session', expires_at: new Date(Date.now() + 60000).toISOString() },
+      toolRequest: () => {
+        runs++
+        return new Promise(resolve => { finish = resolve })
+      },
+      script: { onSend(socket, frame) {
+        if (frame.event_type === 'interaction.connect' && socket === WebSocket.all[0]) {
+          socket.serve({ event_type: 'interaction.connected' })
+        }
+      } }
+    })
+    try {
+      await t.engine.start({ model: 'gemini-live-duplex-1' })
+      const first = t.sockets()[0]
+      const request = { event_type: 'function_call', call_id: 'lookup', name: 'recall_memory', arguments: { query: 'tea' } }
+      first.serve(request)
+      first.close(1011, quota ? 'quota exceeded' : 'offline')
+      for (let i = 0; i < 100 && t.sockets().length < 2; i++) await tick(5)
+      finish({ result: { value: 'tea' } })
+      await tick()
+      const next = t.sockets()[1]
+      if (!quota) {
+        next.serve({ event_type: 'interaction.connected' })
+        await tick()
+        next.serve(request)
+      }
+      for (let i = 0; i < 100 && t.engine.snapshot().phase !== 'live'; i++) await tick(5)
+      assert.equal(runs, 1)
+      assert.equal(t.engine.snapshot().phase, 'live')
+      const replies = next.sent.filter(f => f.event_type === 'function_result' || f.toolResponse)
+      assert.equal(replies.length, quota ? 0 : 1)
+      if (!quota) assert.equal(replies[0].result.value, 'tea')
+    } finally { await t.engine.stop() }
+  })
+}
+
+test('Duplex cancellation exits live state and ignores trailing events', async () => {
+  installBrowserFakes()
+  const t = makeEngine({ sessionOverride: { interaction_id: 'test' }, script: { onSend(socket, frame) {
+    if (frame.event_type === 'interaction.connect') socket.serve({ event_type: 'interaction.connected' })
+  } } })
+  try {
+    await t.engine.start({ model: 'gemini-live-duplex-1' })
+    const socket = t.sockets()[0]
+    socket.serve({ event_type: 'interaction.status_update', status: 'cancelled' })
+    socket.serve({ event_type: 'output.audio.append', data: 'AAA=' })
+    assert.equal(t.engine.snapshot().phase, 'idle')
+    assert.equal(socket.readyState, 3)
+    assert.equal(t.engine.snapshot().modelSpeaking, false)
+  } finally { await t.engine.stop() }
+})
+
+test('a rejected Duplex socket cannot attach late and run an outstanding tool', async () => {
+  installBrowserFakes()
+  let runs = 0
+  const t = makeEngine({
+    sessionOverride: { interaction_id: 'test' },
+    toolRequest: async () => { runs++; return { result: {} } },
+    script: { onSend(socket, frame) {
+      if (frame.event_type !== 'interaction.connect') return
+      socket.serve({ event_type: 'error', error: { code: 429 } })
+      socket.serve({ event_type: 'interaction.connected' })
+      socket.serve({ event_type: 'function_call', call_id: 'late', name: 'recall_memory', arguments: {} })
+    } }
+  })
+  try {
+    await t.engine.start({ model: 'gemini-live-duplex-1' })
+    assert.equal(t.engine.snapshot().model, 'gemini-4-live')
+    assert.equal(runs, 0)
+  } finally { await t.engine.stop() }
+})
+
+test('Duplex blocks a duplicate format reply and late unsolicited output, keeps repeats and narration', async () => {
+  const Ctx = installBrowserFakes()
+  const realNow = Date.now
+  let shift = 0
+  Date.now = () => realNow() + shift
+  const t = makeEngine({ sessionOverride: { interaction_id: 'test' }, script: { onSend(socket, frame) {
+    if (frame.event_type === 'interaction.connect') socket.serve({ event_type: 'interaction.connected' })
+  } } })
+  try {
+    await t.engine.start({ model: 'gemini-live-duplex-1' })
+    const s = t.sockets()[0]
+    let id = 0
+    const caption = (source, text) => {
+      const transcript_id = String(++id)
+      s.serve({ event_type: 'output.transcript.start', source, transcript_id })
+      s.serve({ event_type: 'output.transcript.delta', transcript_id, text })
+      s.serve({ event_type: 'output.transcript.stop', transcript_id })
+    }
+    const speak = text => {
+      s.serve({ event_type: 'output.audio.append', data: 'AEI=' })
+      caption('model', text)
+    }
+    const heard = () => t.engine.snapshot().transcript.filter(x => x.role === 'assistant').map(x => x.text)
+    caption('user', 'What is the capital of France?')
+    speak('Paris.')
+    caption('user', 'Please answer in one sentence.')
+    speak('The capital of France is Paris.')
+    assert.deepEqual(heard(), ['Paris.'])
+    caption('user', 'Please repeat that.')
+    speak('Paris.')
+    shift += 9000
+    speak('Still looking that up.')
+    assert.deepEqual(heard(), ['Paris.', 'Paris.'])
+    caption('user', 'What is seven plus five?')
+    speak('That comes out to')
+    caption('user', 'Give me just the number.')
+    speak('12.')
+    assert.equal(heard().at(-1), '12.')
+    caption('user', 'Give me just the number.')
+    speak('Just the number is 12.')
+    caption('user', 'What is the capital of India?')
+    speak('New Delhi')
+    caption('user', 'Please answer in one short sentence.')
+    speak('New Delhi is the capital of India.')
+    assert.deepEqual(heard().slice(-2), ['12.', 'New Delhi'])
+    caption('user', 'Tell a story.')
+    speak('Once upon a time.')
+    shift += 10000
+    speak('Then the bear awoke.')
+    assert.equal(heard().at(-1), 'Then the bear awoke.')
+    assert.equal(Ctx.instances.flatMap(ctx => ctx.played).length, 7)
+    caption('user', 'What is seven plus five?')
+    speak('Let me think.')
+    s.serve({ event_type: 'interaction.status_update', status: 'idle' })
+    shift += 8000
+    speak('Twelve.')
+    assert.equal(heard().at(-1), 'Twelve.')
+    assert.equal(Ctx.instances.flatMap(ctx => ctx.played).length, 9)
+    caption('user', 'Explain the calculation.')
+    speak('The first step is')
+    shift += 9000
+    speak('Start at seven.')
+    assert.equal(heard().at(-1), 'Start at seven.')
+    s.serve({ event_type: 'output.transcript.start', source: 'model', transcript_id: 'prior' })
+    s.serve({ event_type: 'output.transcript.delta', transcript_id: 'prior', text: 'Then add five.' })
+    caption('user', 'What is six times six?')
+    s.serve({ event_type: 'output.transcript.stop', transcript_id: 'prior' })
+    shift += 9000
+    speak('Thirty-six.')
+    assert.equal(heard().at(-1), 'Thirty-six.')
+    caption('user', 'What is the capital of Italy?')
+    speak('The capital is Rome.')
+    caption('user', 'Please answer in one sentence.')
+    speak('Rome.')
+    assert.equal(heard().at(-1), 'The capital is Rome.')
+    caption('user', 'What is the capital of Japan?')
+    speak('It is Tokyo.')
+    s.serve({ event_type: 'interaction.status_update', status: 'idle' })
+    shift += 9000
+    speak('It is Tokyo.')
+    assert.equal(heard().filter(t => t === 'It is Tokyo.').length, 1)
+  } finally { Date.now = realNow; await t.engine.stop() }
 })
 
 let failed = 0

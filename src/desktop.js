@@ -33,27 +33,73 @@ const CSS = /*@CSS@*/ ''
 
 const $call = atom(null)
 const $status = atom(null)
-const $models = atom([])
-const $choice = atom({ model: '', voice: '', persona: '' })
+const $choice = atom({ voice: '', persona: '', thinkingLevel: 'minimal' })
 
 let engine = null
 let pluginCtx = null
 let voiceSessionId = ''
 let scopeId = 0
 
+// The SDK routes REST and RPC through the current focus. Keep an open
+// Gemini socket alive across agent navigation, without moving the call's tools.
+let owner
+let resumeSession
+
+function currentRoute() {
+  const state = host.state
+  const focus = state.focusedSessionOwner?.get()
+  const connection = state.connectionId?.get() ?? state.activeConnectionId?.get()
+  return {
+    connection,
+    focusedConnection: focus?.connectionId || connection,
+    profile: focus?.profile ?? state.focusedSessionProfile?.get() ?? state.profile?.get() ?? state.activeProfile?.get(),
+    gateway: state.gatewayProfile?.get()
+  }
+}
+
+function atOwner() {
+  const route = currentRoute()
+  return owner && route.connection === owner.connection && route.focusedConnection === owner.focusedConnection &&
+    route.profile === owner.profile && route.gateway === owner.gateway
+}
+
+function wakeSession() {
+  resumeSession?.()
+  resumeSession = null
+}
+
+function showCall(snapshot) {
+  const view = atOwner() ? snapshot : {
+    ...snapshot, away: owner.profile || 'the original agent',
+    transcript: [], activity: [], threads: [], delegation: null, delegations: [], targetThread: null
+  }
+  $call.set(view)
+  publishCall(view)
+}
+
+function routeChanged() {
+  const route = currentRoute()
+  const snapshot = engine?.snapshot()
+  if (route.connection !== owner.connection || (!atOwner() && (!active(snapshot) || owner.profile == null))) {
+    resetProfile()
+    return
+  }
+  if (atOwner()) wakeSession()
+  if (snapshot) showCall(snapshot)
+}
+
 function resetProfile() {
+  owner = currentRoute()
+  wakeSession()
   scopeId += 1
   voiceSessionId = ''
   if (engine) void engine.stop()
   engine = null
   $call.set(null)
   $status.set(null)
-  $models.set([])
-  $choice.set({ model: '', voice: '', persona: '' })
+  $choice.set({ voice: '', persona: '', thinkingLevel: 'minimal' })
   publishCall({ phase: 'idle' })
-  void refreshStatus().then(status => {
-    if (status && status.configured) void refreshModels()
-  })
+  void refreshStatus()
 }
 
 function idle(call) {
@@ -76,6 +122,10 @@ function getDelegations(call) {
   return call.delegation ? [call.delegation] : []
 }
 
+function returnMessage(call) {
+  return `Return to ${call.away} to ${call.phase === 'live' ? 'use Hermes tools' : 'connect the call'}.`
+}
+
 function phaseLabel(call) {
   if (!call) {
     return 'Ready'
@@ -85,6 +135,9 @@ function phaseLabel(call) {
     case 'connecting':
       return 'Connecting…'
     case 'reconnecting':
+      if (call.muted) return 'Reconnecting — Muted'
+      if (call.micRecovery === 'full') return 'Reconnecting — Buffer full'
+      if (call.micRecovery === 'listening') return 'Reconnecting — Still listening'
       return 'Reconnecting…'
     case 'error':
       return 'Call failed'
@@ -94,6 +147,7 @@ function phaseLabel(call) {
       if (call.muted) {
         return call.pausedUntil ? 'Paused' : 'Muted'
       }
+      if (call.micRecovery === 'sending') return 'Sending buffered speech…'
       if (call.modelSpeaking) {
         return 'Speaking'
       }
@@ -104,7 +158,7 @@ function phaseLabel(call) {
       if (delegations.some(d => d && d.status === 'working')) {
         return `${call.agentName} is working`
       }
-      return call.userSpeaking ? 'Hearing you' : 'Listening'
+      return call.userSpeaking ? 'Hearing you' : call.thinking ? 'Thinking…' : call.recentlyConnected ? 'Connected' : 'Listening'
     }
     default:
       return 'Ready'
@@ -181,12 +235,19 @@ function getEngine() {
   const scope = scopeId
   function assertScope() {
     if (scope !== scopeId) throw new Error('Hermes profile changed.')
+    if (!atOwner()) throw new Error('Return to the original agent to use Hermes tools.')
   }
   engine = createGeminiLiveEngine({
     rest: async (...args) => {
+      // A token request already sent to the owner is safe to finish.
+      // Never mint a new token against the agent currently being viewed.
+      const session = args[0] === '/session'
+      while (session && scope === scopeId && !atOwner() && active($call.get())) {
+        await new Promise(resolve => { resumeSession = resolve })
+      }
       assertScope()
       const response = await rest(...args)
-      assertScope()
+      if (!session || scope !== scopeId) assertScope()
       return response
     },
     rpc: async (method, params, timeoutMs) => {
@@ -195,9 +256,13 @@ function getEngine() {
       assertScope()
       return response
     },
-    onEvent: listener => pluginCtx.onEvent('*', listener),
-    focus: () => ({ sessionId: host.state.focusedSessionId.get(), storedId: host.state.focusedStoredSessionId.get() }),
-    submitToChat: (sessionId, text) => scope === scopeId && host.composer.submit(sessionId, text),
+    onEvent: listener => pluginCtx.onEvent('*', event => {
+      if (scope === scopeId && atOwner()) listener(event)
+    }),
+    focus: () => scope === scopeId && atOwner()
+      ? { sessionId: host.state.focusedSessionId.get(), storedId: host.state.focusedStoredSessionId.get() }
+      : {},
+    submitToChat: (sessionId, text) => scope === scopeId && atOwner() && host.composer.submit(sessionId, text),
     // A call started with no chat open still needs somewhere for the work to run.
     ensureSession: async () => {
       assertScope()
@@ -209,8 +274,11 @@ function getEngine() {
 
       return voiceSessionId
     },
-    chatContext,
-    gestures: () => gesturesReady,
+    chatContext: async () => {
+      assertScope()
+      return chatContext()
+    },
+    gestures: () => scope === scopeId && atOwner() && gesturesReady,
     log: (level, message) => {
       if (level !== 'debug') {
         console.info(`[gemini-live-voice] ${message}`)
@@ -219,43 +287,37 @@ function getEngine() {
   })
   engine.subscribe(snapshot => {
     if (scope !== scopeId) return
-    $call.set(snapshot)
-    publishCall(snapshot)
+    if (!atOwner() && (snapshot.phase === 'idle' || snapshot.phase === 'error')) {
+      resetProfile()
+      return
+    }
+    showCall(snapshot)
   })
 
   return engine
 }
 
 async function refreshStatus() {
+  if (!atOwner()) return null
   const scope = scopeId
   const prev = $status.get()
   try {
     const next = await rest('/status')
-    if (scope !== scopeId) return null
+    if (scope !== scopeId || !atOwner()) return null
     if (prev && prev.agent_name && next && next.agent_name && prev.agent_name !== next.agent_name) {
       voiceSessionId = ''
     }
     $status.set(next)
   } catch (error) {
-    if (scope !== scopeId) return null
+    if (scope !== scopeId || !atOwner()) return null
     $status.set({ ok: false, error: (error && error.message) || String(error) })
   }
 
   return $status.get()
 }
 
-async function refreshModels() {
-  const scope = scopeId
-  try {
-    const response = await rest('/models')
-    if (scope !== scopeId) return
-    $models.set((response && response.models) || [])
-  } catch {
-    if (scope === scopeId) $models.set([])
-  }
-}
-
 async function startCall(options) {
+  if (active(engine?.snapshot()) || !atOwner()) return
   const scope = scopeId
   haptic('open')
   const status = $status.get() || (await refreshStatus())
@@ -274,9 +336,7 @@ async function startCall(options) {
 
   const saved = $choice.get()
   const merged = { ...(options || {}) }
-  if (!merged.model && saved.model) {
-    merged.model = saved.model
-  }
+  merged.thinkingLevel = merged.thinkingLevel || saved.thinkingLevel
   if (!merged.voice && saved.voice) {
     merged.voice = saved.voice
   }
@@ -451,7 +511,7 @@ function CallBar() {
           }),
           jsx('div', {
             className: 'glive-bar__caption',
-            children: caption ? `${caption.role === 'user' ? 'You: ' : ''}${caption.text}` : 'Say something…'
+            children: call.away ? returnMessage(call) : caption ? `${caption.role === 'user' ? 'You: ' : ''}${caption.text}` : 'Say something…'
           })
         ]
       }),
@@ -1009,7 +1069,7 @@ function Threads({ visible, call, live }) {
                                     jsxs('div', {
                                       style: { display: 'flex', gap: '0.25rem' },
                                       children: [
-                                        live
+                                        live && call?.model !== GL_DUPLEX
                                           ? jsx('button', {
                                               className: 'glive-thread__btn',
                                               onClick: () => getEngine().sendText(`Give me a quick progress update on thread “${r.displayLabel || r.title}”.`),
@@ -1068,31 +1128,24 @@ function Threads({ visible, call, live }) {
 function ConsolePage() {
   const call = useValue($call)
   const status = useValue($status)
-  const models = useValue($models)
   const choice = useValue($choice)
   const [tab, setTab] = useState('transcript')
   const [text, setText] = useState('')
   const setChoice = patch => $choice.set({ ...$choice.get(), ...patch })
 
   useEffect(() => {
-    void refreshStatus().then(s => {
-      if (s && s.configured) {
-        void refreshModels()
-      }
-    })
+    void refreshStatus()
     void getEngine().refreshThreads({ scope: 'all' }).catch(() => undefined)
   }, [])
 
   const live = active(call)
+  const [nextModel, setNextModel] = useState(GL_MODEL)
+  const model = live ? call.model : nextModel
+  const duplex = model === GL_DUPLEX
   const workingThreads = (call && call.threads ? call.threads.filter(t => t.working).length : 0)
   const settings = (status && status.settings) || {}
-  const model = choice.model || (call && call.model) || settings.model || 'gemini-3.8-live'
   const voice = choice.voice || (call && call.voice) || settings.voice || 'Laomedeia'
   const persona = choice.persona || (call && call.persona) || settings.persona || 'hermes'
-  const modelOptions = models.length ? models.map(m => ({ id: m.id, label: m.label })) : [{ id: model, label: model }]
-  if (!modelOptions.some(o => o.id === model)) {
-    modelOptions.unshift({ id: model, label: model })
-  }
   const voiceOptions = ((status && status.voices) || [voice]).map(v => ({ id: v, label: v }))
   const personaOptions = ((status && status.personas) || [{ id: persona, label: persona }]).map(p => ({ id: p.id, label: p.label }))
   const notConfigured = status && status.ok && !status.configured
@@ -1107,7 +1160,7 @@ function ConsolePage() {
           jsx('div', { className: 'glive-stage__phase', children: phaseLabel(call) }),
           jsx('div', {
             className: 'glive-dim',
-            children: live ? jsxs('span', { children: [`${call.model} · ${call.voice} · ${call.personaLabel} · `, jsx(Ticker, { since: call.startedAt })] }) : 'Full-duplex voice with your Hermes agent'
+            children: live ? jsxs('span', { children: [`${glModelLabel(model)} · ${call.voice} · ${call.personaLabel} · `, jsx(Ticker, { since: call.startedAt })] }) : 'Full-duplex voice with your Hermes agent'
           }),
           call && call.phase === 'error' ? jsx('div', { className: 'glive-error', children: call.error }) : null,
           notConfigured
@@ -1132,7 +1185,7 @@ function ConsolePage() {
                     Button,
                     {
                       disabled: Boolean(notConfigured),
-                      onClick: () => void startCall({ model, voice, persona }),
+                      onClick: () => { setNextModel(GL_MODEL); void startCall({ model, voice, persona, thinkingLevel: choice.thinkingLevel }) },
                       size: 'lg',
                       type: 'button',
                       variant: 'default',
@@ -1145,8 +1198,10 @@ function ConsolePage() {
           jsxs('div', {
             className: 'glive-pickers',
             children: [
-              jsx(Picker, { disabled: live, label: 'Model', onChange: v => setChoice({ model: v }), options: modelOptions, value: model }),
+              jsx(Picker, { disabled: live, label: 'Model', onChange: setNextModel, options: GL_MODELS, value: model }),
+              jsx(Picker, { disabled: live, label: 'Thinking', onChange: v => setChoice({ thinkingLevel: v }), options: duplex ? GL_THINKING_OPTIONS.slice(1) : GL_THINKING_OPTIONS, value: live ? call.thinkingLevel : glDepth(model, choice.thinkingLevel) }),
               jsx(Picker, {
+                disabled: Boolean(call?.away),
                 label: 'Voice',
                 onChange: v => {
                   setChoice({ voice: v })
@@ -1158,6 +1213,7 @@ function ConsolePage() {
                 value: voice
               }),
               jsx(Picker, {
+                disabled: Boolean(call?.away),
                 label: 'Persona',
                 onChange: v => {
                   setChoice({ persona: v })
@@ -1170,8 +1226,8 @@ function ConsolePage() {
               })
             ]
           }),
-          jsx(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
-          live
+          call?.away ? jsx('div', { children: returnMessage(call) }) : jsx(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
+          duplex ? jsx('div', { className: 'glive-dim glive-small', children: 'Duplex is voice-only. Choose Gemini 4 Live for typed messages and timed stories.' }) : live
             ? jsx('form', {
                 className: 'glive-type',
                 onSubmit: event => {
@@ -1193,7 +1249,7 @@ function ConsolePage() {
       }),
       jsxs('section', {
         className: 'glive-side',
-        children: [
+        children: call?.away ? null : [
           jsx('div', {
             className: 'glive-tabs',
             children: [
@@ -1229,6 +1285,7 @@ export default {
   name: 'Gemini Live Voice',
   register(ctx) {
     pluginCtx = ctx
+    owner = currentRoute()
     voiceSessionId = ''
 
     if (!document.getElementById(STYLE_ID)) {
@@ -1240,9 +1297,10 @@ export default {
 
     ctx.onDispose(() => {
       scopeId += 1
+      wakeSession()
       $call.set(null)
       voiceSessionId = ''
-      $choice.set({ model: '', voice: '', persona: '' })
+      $choice.set({ voice: '', persona: '', thinkingLevel: 'minimal' })
       if (engine) {
         void engine.stop()
         engine = null
@@ -1258,28 +1316,29 @@ export default {
     })
     ctx.addEventListener(window, 'hermes:approval-answered', event => {
       const detail = event.detail || {}
-      if (engine && detail.source === 'airpods-approvals') {
+      if (engine && atOwner() && detail.source === 'airpods-approvals') {
         engine.gestureAnswered(detail.requestId, detail.choice)
       }
     })
     ctx.addEventListener(window, 'hermes:voice-call-query', () => {
       callSaid = ''
-      publishCall(engine ? engine.snapshot() : { phase: 'idle' })
+      publishCall($call.get() || { phase: 'idle' })
     })
     window.dispatchEvent(new CustomEvent('hermes:airpods-gestures-query'))
     ctx.onDispose(() => window.dispatchEvent(new CustomEvent('hermes:voice-call', { detail: { source: 'gemini-live-voice', active: false, sessionId: null, speaking: false } })))
 
     const onScopeRefresh = () => {
+      if (!atOwner()) return
       voiceSessionId = ''
       void refreshStatus()
     }
     ctx.onEvent('plugin.gemini-live-voice.settings.changed', onScopeRefresh)
-    ctx.onEvent('profile.changed', resetProfile)
+    ctx.onEvent('profile.changed', () => owner.profile == null ? resetProfile() : routeChanged())
     ctx.onEvent('profiles.changed', onScopeRefresh)
-    ctx.onEvent('connection.changed', resetProfile)
-    for (const key of ['activeProfile', 'profile', 'activeConnectionId', 'connectionId', 'connected']) {
+    ctx.onEvent('connection.changed', () => owner.connection == null ? resetProfile() : routeChanged())
+    for (const key of ['activeProfile', 'profile', 'focusedSessionOwner', 'focusedSessionProfile', 'gatewayProfile', 'activeConnectionId', 'connectionId', 'connected']) {
       const stateAtom = host.state && host.state[key]
-      const changed = key === 'connected' ? onScopeRefresh : resetProfile
+      const changed = key === 'connected' ? onScopeRefresh : routeChanged
       if (stateAtom && typeof stateAtom.listen === 'function') {
         const unsub = stateAtom.listen(changed)
         if (typeof unsub === 'function') {
@@ -1311,7 +1370,7 @@ export default {
           data: {
             label: 'Gemini Live Voice (full-duplex, delegates to Hermes)',
             shortLabel: 'Gemini Live Voice',
-            detail: 'Your Gemini API key · pick the model on the call screen',
+            detail: 'Your Gemini API key · Gemini 4 Live',
             start: () => void startCall()
           }
         }

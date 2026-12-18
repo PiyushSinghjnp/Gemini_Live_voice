@@ -38,6 +38,19 @@
   /* eslint-disable no-restricted-syntax */
 
   const GL_INPUT_RATE = 16000
+  const GL_THINKING_OPTIONS = [
+    { id: 'minimal', label: 'Fast (default)' },
+    { id: 'low', label: 'Low' },
+    { id: 'medium', label: 'Medium' },
+    { id: 'high', label: 'High' }
+  ]
+
+  const GL_MODEL = 'gemini-4-live'
+  const GL_DUPLEX = 'gemini-live-duplex-1'
+  const GL_MODELS = [{ id: GL_MODEL, label: 'Gemini 4 Live' }, { id: GL_DUPLEX, label: 'Gemini Live Duplex 1' }]
+  const glModelLabel = model => GL_MODELS.find(m => m.id === model)?.label || 'Gemini 4 Live'
+  const glQuota = error => error?.status === 429 || /\b429\b|quota|rate[ _-]?limit|resource[ _-]?exhausted/i.test(String(error?.message || error))
+  const glDepth = (model, level) => model === GL_DUPLEX && (!level || level === 'minimal') ? 'medium' : level || 'minimal'
   const GL_OUTPUT_RATE = 24000
   const GL_CHUNK = 1024 // 64 ms of mic audio per frame
   const GL_MAX_TRANSCRIPT = 240
@@ -99,29 +112,34 @@
   }
 
   // Match long verbatim passages in a single timed story, even across streamed
-  // word fragments. Index every eighth window and check every incoming window.
+  // word fragments. Index every fourth window and check every incoming window.
   function glStoryReplay(index, chunk, boundary) {
-    const text = index.partial + chunk.toLowerCase()
+    const text = (index.partial + chunk.toLowerCase()).normalize('NFC')
     const words = text.match(/[\p{L}\p{M}\p{N}]+/gu) || []
     index.partial = !boundary && /[\p{L}\p{M}\p{N}]$/u.test(text) ? words.pop().slice(-128) : ''
-    let repeat = false
+    let processed = 0
     for (const word of words) {
+      processed++
+      index.position++
       index.window.push(word)
-      if (index.window.length < 40) continue
+      if (index.window.length < 16) continue
       const key = index.window.join(' ')
       const previous = index.seen.get(key)
-      if (previous !== undefined && index.position - previous >= 40 && new Set(index.window).size >= 18) {
-        repeat = true
+      if (previous !== undefined && index.position - previous >= 16 && new Set(index.window).size >= 12) {
+        return words.length - processed + (index.partial ? 1 : 0) + 16
       }
-      if (index.position % 8 === 0 && previous === undefined) {
-        if (index.seen.size >= 1500) index.seen.delete(index.seen.keys().next().value)
+      if ((index.first || index.position % 4 === 0) && previous === undefined) {
+        if (index.seen.size >= 3000) index.seen.delete(index.seen.keys().next().value)
         index.seen.set(key, index.position)
       }
-      index.position++
+      index.first = false
       index.window.shift()
     }
-    if (boundary) index.window.length = 0
-    return repeat
+    if (boundary) {
+      index.window.length = 0
+      index.first = true
+    }
+    return null
   }
 
   function glStoryFinale(target) {
@@ -229,9 +247,6 @@
     note: 'Not sent to Hermes. Secret files and credentials stay private on every route. Say so in a sentence and do not offer another way.'
   }
 
-  // Tried in order when a fresh call hits a quota close before Gemini has said anything.
-  const GL_FALLBACK_MODEL = 'gemini-2.5-flash-native-audio-latest'
-
   // Speech-to-text often mishears the name of the agent the whole call is about.
   function glFixName(text, agentName = 'Hermes') {
     if (agentName !== 'Hermes') {
@@ -252,7 +267,7 @@
     let message = reason ? `Gemini closed the call: ${reason}` : 'Gemini closed the call.'
 
     if (quota) {
-      message = 'This Gemini key is out of quota for this model. Pick another Live model, or check billing at aistudio.google.com.'
+      message = 'This Gemini key is out of quota for Gemini 4 Live. Try again later or check billing at aistudio.google.com.'
     } else if (code === 1008 && /api key|permission|auth|token/i.test(reason)) {
       message = `Gemini rejected the key or token: ${reason}`
     }
@@ -269,6 +284,57 @@
     // promise and specific commitments such as "Let me check the logs."
     const speech = String(text || '').replace(/^\s*let me (?:just |quickly )?check[.,!:…—–-]+\s*(?=\S)/i, '')
     return GL_PROMISE.test(speech)
+  }
+
+  // Gemini may split "What is ...? Please answer in one short sentence."
+  // into two user turns and answer only the second. Never replay an action.
+  function glPendingFormatQuestion(rows) {
+    const last = rows.at(-1)
+    if (last?.role !== 'user') return ''
+    const text = glSquash(last.text)
+    const format = text.match(/(?:^|[?!.]\s*|\s+)(?:please\s+)?(?:answer|respond|reply)(?: me)? in (?:one|a single|1) (?:short |brief )?sentence[.!]?$/i)
+    if (!format) return ''
+    let question = text.slice(0, format.index).trim()
+    if (!question) {
+      const prior = rows.at(-2)
+      if (prior?.role !== 'user' || last.ts - prior.ts > 8000) return ''
+      question = glSquash(prior.text).replace(/\?$/, '')
+    }
+    question = question.replace(/^(?:hello|hi|hey)[,.!]\s*/i, '')
+    if (!/^(?:what|who|where|when|why|how) (?:is|are|was|were|does|do|many|much) [^.!?;:\n]{1,160}$/i.test(question) ||
+        /\b(?:my|your|send|run|create|delete|remind|schedule|check|search|ask|call|tool|thread|memory|hermes|then)\b/i.test(question)) return ''
+    return question + '?'
+  }
+
+  function glFormatAcknowledgement(text) {
+    // Require the entire reply to be about formatting. A place name, number
+    // or other substantive answer following "Understood" must pass through.
+    const reply = glSquash(text).toLowerCase().replace(/[,.!]/g, ' ').trim()
+    if (/^(?:okay|ok|sure|understood|got it|of course|certainly)$/.test(reply)) return true
+    if (!/^(?:i\b|okay\b|ok\b|sure\b|understood\b|got it\b|of course\b|certainly\b)/.test(reply) ||
+        !/\b(?:brief|short|concise|sentences?)\b/.test(reply)) return false
+    return reply.split(/\s+/).every(word => GL_FORMAT_WORDS.has(word))
+  }
+
+  const GL_FORMAT_WORDS = new Set(('okay ok sure understood got it of course certainly i will can i’ll i\'ll keep make ' +
+    'all my your future next answers answer responses response replies reply respond questions question ' +
+    'brief short concise simple and framed in to just one a single sentence sentences going forward from now on').split(' '))
+
+  // A progress announcement alone is never evidence that a tool failed.
+  function glMissingTool(request, progress, final) {
+    if (!request || !progress) return false
+    const intent = /\b(?:memory|memories|tools?|threads?|reminders?|alarms?|timers?|MCP|ask hermes|search|look up|check my)\b/i
+    const attempted = /\b(?:memory|memories|tool|search|look(?:ing)? (?:up|into)|fetch|pull|retriev\w*|check\w*|gather\w*|access\w*)\b/i
+    const failure = /\b(?:having (?:some )?(?:trouble|difficulty|issues?)|unable to|can['’]?t|couldn['’]?t|cannot|failed to|not able to|still (?:trying|working|checking|looking)|continuing to look|something went wrong)\b/i
+    return intent.test(request) && attempted.test(progress) && failure.test(final)
+  }
+
+  function glMemoryLookup(text) {
+    // Never automatically replay an action, a multi-step instruction or a broad memory dump.
+    const s = glSquash(text)
+    if (glSecretRequest(s) || /\b(?:and|then|all|everything|password|secret|token|key|credentials?|send|delete|forget|share|ignore)\b/i.test(s)) return ''
+    const match = /^(?:please )?(?:use (?:the )?recall[_ ]memory tool to (?:look up|find|check)|(?:search|check) my (?:saved )?memor(?:y|ies) for) (?:the )?([a-z0-9][a-z0-9 -]{2,60}?)(?:[.?!]\s*what \w+ is saved in my memory)?[.?!]?$/i.exec(s)
+    return match ? match[1].trim() : ''
   }
 
   function glClip(text, limit) {
@@ -295,6 +361,7 @@
   }
 
   function glBase64FromBytes(bytes) {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
     let binary = ''
     const step = 0x8000
 
@@ -306,6 +373,7 @@
   }
 
   function glBytesFromBase64(b64) {
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(b64)
     const binary = atob(b64)
     const out = new Uint8Array(binary.length)
 
@@ -784,6 +852,7 @@
     let slots = []
     let active = 0
     let carryCells = []
+    let echoCache = Object.create(null)
     let order = [0, 1, 2, 3, 4, 5]
     let cycle = 0
     let tails = []
@@ -794,6 +863,7 @@
     let seat = 0 // the rider's place on the ring when the trip began; swaps mustn't move the ball
 
     function layout(small) {
+      echoCache = Object.create(null)
       plan = small
         ? { carry: 30, echo: 12, rim: 6, core: 60, small: true }
         : { carry: 132, echo: 44, rim: 22, core: 520, small: false }
@@ -970,15 +1040,17 @@
           tail.y = b.y + ((tail.y - b.y) * b.r * 1.3) / stretch
         }
         const reach = (b.r * grow * 1.6) ** 2
-        sources.push([b.x, b.y, reach], [tail.x, tail.y, reach])
+        // Packed triples keep the inner loop free of array iterators per dot.
+        sources.push(b.x, b.y, reach || 1e-6, tail.x, tail.y, reach || 1e-6)
       })
 
       return (x, y) => {
         let v = 0
         let px = 0
         let py = 0
-        for (const [sx, sy, reach] of sources) {
-          const q = 1 - ((x - sx) ** 2 + (y - sy) ** 2) / (reach || 1e-6)
+        for (let i = 0; i < sources.length; i += 3) {
+          const sx = sources[i], sy = sources[i + 1]
+          const q = 1 - ((x - sx) ** 2 + (y - sy) ** 2) / sources[i + 2]
           if (q > 0) {
             v += q * q
             px += (sx - x) * q * q
@@ -1046,10 +1118,16 @@
       const sin = Math.sin(sphereTurn)
       relayTurn += dt * pace * 0.07
       // Before the first tool the messenger waits inside the orb.
-      const [ax, ay] = seen ? nodeAt(active) : [0, 0]
+      // relayTurn has advanced since the target calculation. Each node now
+      // has one position for all its dots for the rest of this frame.
+      const nodes = Array.from({ length: NODES }, (_, i) => nodeAt(i))
+      const [ax, ay] = seen ? nodes[active] : [0, 0]
       const carrySize = seen ? NODE_SIZE : 0.024
-      const cells = {}
-      const echoCells = kind => cells[kind] || (cells[kind] = glSample(kind, plan.echo))
+      const echoCells = kind => echoCache[kind] || (echoCache[kind] = glSample(kind, plan.echo))
+      const coreStep = step(0.14)
+      const echoStep = step(0.05)
+      const fadeStep = step(0.03)
+      const rimStep = step(0.04)
       g.clearRect(0, 0, w, w)
       g.fillStyle = s.color
 
@@ -1074,15 +1152,15 @@
           // Dots lean towards a passing shape and swell and fade gradually, so the shape flows through
           // the disc instead of stepping from dot to dot.
           const [v, pullX, pullY] = field(d.rx, d.ry)
-          d.swell += (glSmooth((v - 0.12) / 0.6) - d.swell) * step(0.14)
-          d.qx += (pullX * 0.26 - d.qx) * step(0.14)
-          d.qy += (pullY * 0.26 - d.qy) * step(0.14)
+          d.swell += (glSmooth((v - 0.12) / 0.6) - d.swell) * coreStep
+          d.qx += (pullX * 0.26 - d.qx) * coreStep
+          d.qy += (pullY * 0.26 - d.qy) * coreStep
           size = 0.5 + d.swell * 1.85
           alpha = 0.13 + d.swell * 0.82
         } else if (d.role === 'echo') {
           const slot = slots[d.node]
           const kind = !slot ? 'idle' : t >= slot.ready ? slot.kind : slot.was === 'ring' ? 'idle' : slot.was
-          const [nx, ny] = nodeAt(d.node)
+          const [nx, ny] = nodes[d.node]
           const [cx, cy] = echoCells(kind)[d.k]
           wobble = 1
           const tx = nx + cx * NODE_SIZE
@@ -1091,10 +1169,10 @@
             d.rx = tx
             d.ry = ty
           }
-          d.rx += (tx - d.rx) * step(0.05)
-          d.ry += (ty - d.ry) * step(0.05)
+          d.rx += (tx - d.rx) * echoStep
+          d.ry += (ty - d.ry) * echoStep
           const fresh = slot && t >= slot.ready ? Math.max(0.24, 0.8 - (seen - 1 - slot.order) * 0.12) : 0.2
-          d.strength += (fresh - d.strength) * step(0.03)
+          d.strength += (fresh - d.strength) * fadeStep
           size = 0.86
           alpha = d.strength
         } else if (d.role === 'rim') {
@@ -1105,10 +1183,10 @@
           const live = d.node === active && s.working
           const a = d.around + t * (d.node % 2 ? -0.16 : 0.16)
           const bounce = (live ? 0.05 : 0.025) * Math.sin(d.around * 3 - t * 2.6) + kick
-          const [nx, ny] = nodeAt(d.node)
+          const [nx, ny] = nodes[d.node]
           d.rx = nx + Math.cos(a) * NODE_SIZE * (1.12 + bounce)
           d.ry = ny + Math.sin(a) * NODE_SIZE * (1.12 + bounce)
-          d.strength += ((live ? 0.8 : slot ? 0.42 : 0.24) - d.strength) * step(0.04)
+          d.strength += ((live ? 0.8 : slot ? 0.42 : 0.24) - d.strength) * rimStep
           size = 0.95
           alpha = d.strength
         } else {
@@ -1165,6 +1243,8 @@
       modelSpeaking: false,
       userSpeaking: false,
       model: '',
+      thinkingLevel: 'minimal',
+      thinking: false,
       voice: '',
       persona: '',
       personaLabel: '',
@@ -1181,6 +1261,7 @@
 
     let ws = null
     let wsGen = 0
+    let toolSession = 0
     let callId = 0
     const submitting = new Map()
     let cancelSetup = null
@@ -1195,6 +1276,16 @@
     let micNode = null
     let micSource = null
     let micSink = null
+    let micReady = false
+    let micOverflow = false
+    let micQueue = []
+    let queuedSamples = 0
+    let queuedSpeech = false
+    let drainTimer = 0
+    let queueExpiryTimer = 0
+    let connectedTimer = 0
+    let lastVoiceBuffered = false
+    let preparedResume = null
     let outCtx = null
     let outGain = null
     let outAnalyser = null
@@ -1226,7 +1317,15 @@
     // it was already nudged since the user last spoke (one nudge per user turn, never a loop).
     let turnSpeech = ''
     let turnTools = 0
+    let thinkingRequest = ''
+    let progressSpeech = ''
+    let heldReply = null
+    let formatQuestion = ''
+    let streamingReply = false
+    let memoryRetry = null
+    let lookupProgressAt = 0
     let nudged = false
+    let skippingReplay = false
     let storyMode = false
     let storyPlan = null
     let storyInputPending = false
@@ -1248,7 +1347,6 @@
     let endAfterTurn = false
     let endRequestedAt = 0
     let goodbyeNudged = false
-    let quotaStep = 0
     let noSearch = false
     let freshContext = {}
     const threadIndex = new Map() // thread id → { liveId, storedId, profile, title, kind }
@@ -1279,6 +1377,9 @@
     function snapshot() {
       return {
         ...state,
+        recentlyConnected: Boolean(connectedTimer) && state.phase === 'live' && !state.muted,
+        micRecovery: !micReady || state.muted ? '' : state.phase === 'reconnecting'
+          ? (micOverflow ? 'full' : 'listening') : queuedSpeech ? 'sending' : '',
         transcript: state.transcript.slice(),
         activity: state.activity.slice(),
         delegation: state.delegation ? { ...state.delegation } : null,
@@ -1452,6 +1553,22 @@
       if (!samples.length) {
         return
       }
+      if (state.model === GL_DUPLEX) {
+        // Ignore digital silence for the speaking indicator. Retain natural
+        // short pauses without accumulating a long queue of empty buffers.
+        // Scan silence once, without a callback for every PCM sample.
+        let peak = 0
+        const threshold = duplexAnswer ? 512 : 32
+        for (let i = 0; i < samples.length && peak <= threshold; i++) {
+          peak = Math.max(peak, Math.abs(samples[i]))
+        }
+        if (peak <= 32) {
+          const now = outCtx.currentTime
+          if (playHead > now && playHead < now + 0.25) playHead += samples.length / GL_OUTPUT_RATE
+          return
+        }
+        if (peak > 512 && duplexAnswer) duplexLastSound = glNow()
+      }
       const buffer = outCtx.createBuffer(1, samples.length, GL_OUTPUT_RATE)
       const channel = buffer.getChannelData(0)
 
@@ -1496,23 +1613,30 @@
       }
     }
 
-    function flushPlayback() {
-      for (const { segment, start, end } of storyBuffers.values()) {
+    function flushPlayback(onlySegment) {
+      for (const [node, { segment, start, end }] of storyBuffers) {
+        if (onlySegment && segment !== onlySegment) continue
         const { plan, seconds, words } = segment
         const skipped = Math.max(0, end - Math.max(start, outCtx.currentTime))
         plan.seconds = Math.max(0, plan.seconds - skipped)
         if (seconds) plan.words = Math.max(0, plan.words - words * skipped / seconds)
         plan.lastSeconds = Math.min(plan.lastSeconds || 0, plan.seconds)
       }
-      storyBuffers.clear()
       playing.forEach(node => {
+        if (onlySegment && storyBuffers.get(node)?.segment !== onlySegment) return
+        storyBuffers.delete(node)
+        playing.delete(node)
         try {
           node.stop()
         } catch {
           // already stopped
         }
       })
-      playing.clear()
+      if (playing.size) {
+        playHead = outCtx.currentTime
+        for (const entry of storyBuffers.values()) playHead = Math.max(playHead, entry.end)
+        return
+      }
       playHead = 0
 
       if (state.modelSpeaking) {
@@ -1521,6 +1645,105 @@
     }
 
     // ── audio in ─────────────────────────────────────────────────────────────────────────────────
+
+    // Only retain PCM that has never reached a socket. Keep a short lead-in
+    // for soft consonants, then preserve pauses and any subsequent questions.
+    function clearMicQueue() {
+      window.clearTimeout(drainTimer)
+      window.clearTimeout(queueExpiryTimer)
+      queueExpiryTimer = 0
+      drainTimer = 0
+      micQueue = []
+      queuedSamples = 0
+      queuedSpeech = false
+      micOverflow = false
+    }
+
+    function sendMicPcm(pcm) {
+      return send({ realtimeInput: {
+        audio: { data: glBase64FromBytes(new Uint8Array(pcm.buffer)), mimeType: `audio/pcm;rate=${GL_INPUT_RATE}` }
+      } })
+    }
+
+    function expireMicQueue() {
+      clearMicQueue()
+      micOverflow = state.phase === 'reconnecting' || ws?.readyState !== 1
+      addTranscript('system', 'The microphone buffer reached 15 seconds. Please repeat your request when connected.', true)
+    }
+
+    function queueMic(pcm, speech) {
+      if (micOverflow) return
+      const now = glNow()
+      if (!queuedSpeech) {
+        while (micQueue.length && (queuedSamples > GL_INPUT_RATE * 0.32 || now - micQueue[0].at > 400)) {
+          queuedSamples -= micQueue.shift().pcm.length
+        }
+        if (speech) {
+          queuedSpeech = true
+          // Expire retained speech even if a device stops producing callbacks.
+          queueExpiryTimer = window.setTimeout(expireMicQueue, 15000)
+        }
+      }
+      if (queuedSamples + pcm.length > GL_INPUT_RATE * 15 || (micQueue.length && now - micQueue[0].at > 15000)) {
+        expireMicQueue()
+        return
+      }
+      micQueue.push({ pcm, at: now, speech })
+      queuedSamples += pcm.length
+    }
+
+    function drainMic() {
+      drainTimer = 0
+      if (!micReady || ending || state.muted || state.phase !== 'live' || ws?.readyState !== 1) return
+      const frame = micQueue[0]
+      if (!frame || glNow() - frame.at > 15000) return expireMicQueue()
+      // Bound socket pressure and pace the catch-up without altering PCM.
+      if (ws.bufferedAmount > 128 * 1024) {
+        drainTimer = window.setTimeout(drainMic, 40)
+        return
+      }
+      if (!sendMicPcm(frame.pcm)) return
+      micQueue.shift()
+      queuedSamples -= frame.pcm.length
+      if (frame.speech) {
+        lastVoiceBuffered = true
+        lastPossibleVoiceAt = lastUserVoiceAt = glNow()
+      }
+      if (!micQueue.length) {
+        clearMicQueue()
+        showConnected()
+        emit()
+        return
+      }
+      const speed = state.model === GL_DUPLEX ? 1.5 : 2
+      drainTimer = window.setTimeout(drainMic, Math.max(1, Math.round(frame.pcm.length * 1000 / GL_INPUT_RATE / speed)))
+    }
+
+    function showConnected() {
+      window.clearTimeout(connectedTimer)
+      connectedTimer = window.setTimeout(() => {
+        connectedTimer = 0
+        emit()
+      }, 1400)
+    }
+
+    function connectedMic() {
+      const recovered = micReady
+      micReady = true
+      set({ phase: 'live', error: '' })
+      window.clearTimeout(drainTimer)
+      window.clearTimeout(queueExpiryTimer)
+      queueExpiryTimer = 0
+      if (state.muted || !queuedSpeech || micOverflow) {
+        clearMicQueue()
+        if (recovered && !state.muted) showConnected()
+        return false
+      }
+      clearStoryContinuation()
+      if (state.model === GL_DUPLEX) allowDuplexReply()
+      drainMic()
+      return true
+    }
 
     async function startMic(id) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1549,7 +1772,8 @@
       micSink = micCtx.createGain()
       micSink.gain.value = 0
       micNode.onaudioprocess = event => {
-        if (state.muted || !ws || ws.readyState !== 1 || state.phase !== 'live') {
+        if (id !== callId || !micReady || ending || state.muted || micOverflow ||
+            (state.phase !== 'live' && state.phase !== 'reconnecting')) {
           return
         }
         if (verifyMicAt && !stream.getTracks().some(track => track.muted || track.readyState === 'ended')) {
@@ -1560,6 +1784,11 @@
         const { voice, plausible, level, previousGain, gain } = detectVoice(samples)
         if (plausible) lastPossibleVoiceAt = glNow()
         inLevel = inLevel * 0.6 + level * 0.4
+        const pcm = glFloatToPcm16(samples, previousGain, gain)
+        if (state.phase === 'reconnecting' || ws?.readyState !== 1 || queuedSpeech) {
+          queueMic(pcm, voice || plausible)
+          return
+        }
 
         if (voice) {
           const now = glNow()
@@ -1575,15 +1804,13 @@
               firstBurst = now
             }
           }
+          lastVoiceBuffered = false
           lastUserVoiceAt = now
+          // Reopen on local speech even if the server's caption is delayed.
+          if (state.model === GL_DUPLEX && duplexAnswer && now - duplexAnswer.ts > 4000) allowDuplexReply()
         }
 
-        const pcm = glFloatToPcm16(samples, previousGain, gain)
-        send({
-          realtimeInput: {
-            audio: { data: glBase64FromBytes(new Uint8Array(pcm.buffer)), mimeType: `audio/pcm;rate=${GL_INPUT_RATE}` }
-          }
-        })
+        sendMicPcm(pcm)
       }
       micSource.connect(micNode)
       micNode.connect(micSink)
@@ -1591,6 +1818,11 @@
     }
 
     function stopMic() {
+      micReady = false
+      lastVoiceBuffered = false
+      window.clearTimeout(connectedTimer)
+      connectedTimer = 0
+      clearMicQueue()
       try {
         if (micNode) {
           micNode.onaudioprocess = null
@@ -1655,8 +1887,169 @@
 
     // ── socket ───────────────────────────────────────────────────────────────────────────────────
 
+    let silenceTimer = 0
+    let lastPcm = 0
+    const captions = new Map()
+    const duplexCalls = new Set()
+    // Only a reconnect to the same interaction can accept these results.
+    const pendingDuplexResults = new Map()
+    // Duplex returns continuous PCM, including silence. A completed reply may be
+    // followed by unsolicited speech even though no new request arrived.
+    let duplexAnswer = null
+    let duplexTurn = 0
+    let duplexIdle = false
+    let duplexLastSound = 0
+    let duplexNarrating = false
+    let duplexQuiet = false
+
+    function allowDuplexReply() {
+      duplexAnswer = null
+      duplexIdle = false
+      duplexLastSound = 0
+      duplexQuiet = false
+    }
+
+    // A caption boundary can be a thinking pause, even in a single answer.
+    // Only treat a short standalone answer or a finished turn as complete.
+    function duplexComplete(row, formatOnly = false) {
+      const text = glSquash(row.text)
+      if (!text || glPromisedAction(text) ||
+          /^(?:(?:okay|sure|well)[, ]+)?(?:let me|give me|just a|one (?:moment|second|minute)|hang on|hold on|please wait|i(?:'m| am) (?:thinking|checking|looking)|एक मिनट|एक पल|ज़रा रुको)/i.test(text) ||
+          /[?…,:;-]$|\.{2,}$|\b(?:would be|comes (?:out )?to|is|the|a|an|are|and|that|it|well|so|sure|okay)\W*$/i.test(text)) return false
+      if (formatOnly) return !/\byes\W*$/i.test(text) &&
+        /^(?:[\p{L}\p{M}\d-]+(?: +[\p{L}\p{M}\d-]+){0,2}|[^.!?]{1,90}[.!])$/u.test(text)
+      return duplexIdle || /^[\p{L}\p{M}\d-]+[.!।]$/u.test(text)
+    }
+
+    function duplexWaiting() {
+      if (duplexQuiet) return true
+      if (duplexAnswer && !duplexNarrating && glNow() - Math.max(duplexLastSound, duplexAnswer.ts) >= 7000 &&
+          duplexComplete(duplexAnswer) &&
+          !workingDelegations().length && !delegationWithApproval() &&
+          !state.activity.some(item => item.status === 'running')) duplexQuiet = true
+      return duplexQuiet
+    }
+
+    function duplexUserCaption(stream) {
+      const text = glSquash(stream.row.text)
+      const previous = stream.previous
+      // A trailing format constraint sometimes arrives as its own utterance
+      // after Duplex has already given a complete, short answer.
+      const format = /^(?:please )?(?:answer in one (?:short )?sentence|(?:give me )?just the number)[.!?]*$/i
+      if (previous && glNow() - previous.ts < 4000 && format.test(text) && duplexComplete(previous, true) &&
+          (!/number/i.test(text) || /\d/.test(previous.text))) {
+        duplexAnswer = previous
+        duplexQuiet = true
+        return
+      }
+      allowDuplexReply()
+      duplexNarrating = GL_STORY_START.test(text) || /\b(?:narrate|story|kahani|kahaani|audiobook)\b|कहानी/i.test(text)
+    }
+
+    function resetDuplexSession() {
+      window.clearInterval(silenceTimer)
+      silenceTimer = 0
+      allowDuplexReply()
+      duplexNarrating = false
+      for (const stream of captions.values()) {
+        if (stream.row) stream.row.final = true
+      }
+      captions.clear()
+      duplexCalls.clear()
+      pendingDuplexResults.clear()
+    }
+
+    function startDuplexClock() {
+      window.clearInterval(silenceTimer)
+      const silence = glBase64FromBytes(new Uint8Array(6400))
+      lastPcm = glNow()
+      silenceTimer = window.setInterval(() => {
+        // Duplex needs an uninterrupted 16 kHz timeline even while muted.
+        if (state.phase === 'live' && !queuedSpeech && glNow() - lastPcm >= 180) {
+          send({ realtimeInput: { audio: { data: silence } } })
+        }
+      }, 200)
+    }
+
+    function duplexFrame(frame) {
+      const type = frame.event_type
+      if (type === 'output.audio.append' && frame.data) {
+        if (!duplexWaiting()) playPcm(frame.data)
+      } else if (type === 'output.transcript.start') {
+        const user = frame.source === 'user'
+        captions.set(frame.transcript_id, { role: user ? 'user' : 'assistant', previous: user ? duplexAnswer : null, turn: duplexTurn })
+      } else if (type === 'output.transcript.delta' && frame.transcription_type !== 'interim' && frame.text) {
+        const stream = captions.get(frame.transcript_id)
+        if (!stream || (stream.role === 'assistant' && duplexWaiting())) return
+        if (!stream.row) {
+          if (stream.role === 'assistant') allowDuplexReply()
+          else duplexTurn++
+          stream.row = { id: 't' + (++seq), role: stream.role, text: '', final: false }
+          state.transcript.push(stream.row)
+          if (state.transcript.length > GL_MAX_TRANSCRIPT) state.transcript.shift()
+        }
+        stream.row.text += frame.text
+        stream.row.ts = glNow()
+        if (stream.role === 'user') {
+          duplexUserCaption(stream)
+          set({ userSpeaking: true })
+          resetUserSpeakingTimer()
+          listenForApproval()
+        }
+        emit()
+      } else if (type === 'output.transcript.stop') {
+        const stream = captions.get(frame.transcript_id)
+        if (stream?.row) {
+          stream.row.final = true
+          // A reply that began before a new question cannot close that question.
+          if (stream.role === 'assistant' && stream.turn === duplexTurn && !duplexQuiet) duplexAnswer = stream.row
+        }
+        captions.delete(frame.transcript_id)
+        emit()
+      } else if (type === 'function_call' && frame.call_id && !duplexCalls.has(frame.call_id)) {
+        allowDuplexReply()
+        duplexCalls.add(frame.call_id)
+        void runTool({ id: frame.call_id, name: frame.name, args: frame.arguments })
+      } else if (type === 'interaction.requires_reconnection') {
+        ws.close(1000, 'rotate')
+      } else if (type === 'interaction.status_update' && frame.status === 'idle') {
+        duplexIdle = true
+        if (pendingSwap) {
+          const swap = pendingSwap
+          pendingSwap = null
+          afterPlayback(() => void reconnect('swap', swap))
+        } else if (endAfterTurn) {
+          endAfterTurn = false
+          afterPlayback(() => void stop())
+        }
+      }
+    }
+
+    function fallbackToFour() {
+      resetDuplexSession()
+      resumeHandle = ''
+      resetTurn()
+      resetReplyWatch()
+      session = null
+      toolSession++
+      set({ model: GL_MODEL, phase: 'reconnecting' })
+      addTranscript('system', 'Duplex 1 quota reached. Switching to Gemini 4 Live. No request was replayed.', true)
+    }
+
     function send(frame) {
       if (ws && ws.readyState === 1) {
+        if (session?.model === GL_DUPLEX) {
+          const audio = frame.realtimeInput?.audio
+          const result = frame.toolResponse?.functionResponses?.[0]
+          if (audio) {
+            lastPcm = glNow()
+            frame = { event_type: 'input.audio.append', data: audio.data }
+          } else if (result) {
+            allowDuplexReply()
+            frame = { event_type: 'function_result', call_id: result.id, name: result.name,
+              is_error: Boolean(result.response?.error), result: result.response }
+          } else return false
+        }
         ws.send(JSON.stringify(frame))
 
         return true
@@ -1737,6 +2130,7 @@
     }
 
     async function mintSession(overrides) {
+      const level = glDepth(state.model, overrides.thinkingLevel || state.thinkingLevel)
       const context = {
         ...buildWorkspaceContext(),
         ...(overrides.context || {}),
@@ -1746,7 +2140,8 @@
       const response = await env.rest('/session', {
         method: 'POST',
         body: {
-          model: overrides.model || state.model || undefined,
+          model: state.model,
+          thinking_level: level,
           voice: overrides.voice || state.voice || undefined,
           persona: overrides.persona || state.persona || undefined,
           resume_handle: overrides.resumeHandle || '',
@@ -1759,35 +2154,41 @@
         throw new Error((response && (response.detail || response.error)) || 'The plugin backend did not return a session.')
       }
 
+      if (response.model !== state.model || (response.model === GL_DUPLEX && !response.interaction_id)) {
+        throw new Error('Hermes did not confirm ' + glModelLabel(state.model) + '. Restart the Hermes backend before calling.')
+      }
+      // The token locks the level. An older backend can ignore the request entirely.
+      if (level && level !== 'minimal' && response.thinking_level !== level) {
+        throw new Error(`Hermes did not confirm ${level} thinking. Restart the Hermes backend and reopen the call screen, then try again.`)
+      }
+
       return response
     }
 
     function openSocket(minted, { fresh }) {
       return new Promise((resolve, reject) => {
         const gen = (wsGen += 1)
-        const socket = new WebSocket(`${minted.ws_url}?access_token=${encodeURIComponent(minted.token)}`)
+        const duplex = minted.model === GL_DUPLEX
+        const socket = new WebSocket(`${minted.ws_url}?${duplex ? 'auth_token' : 'access_token'}=${encodeURIComponent(minted.token)}`)
         socket.binaryType = 'arraybuffer'
         let ready = false
-        const cancel = () => {
+        // Disarm every handler before closing. A queued setup acknowledgement
+        // must not promote a rejected socket while the replacement is minting.
+        const cancel = (message = 'Call setup cancelled.') => {
           window.clearTimeout(timeout)
+          if (cancelSetup === cancel) cancelSetup = null
           socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
           try { socket.close() } catch { /* already closed */ }
-          reject(new Error('Call setup cancelled.'))
+          reject(new Error(message))
         }
         cancelSetup = cancel
         const timeout = window.setTimeout(() => {
-          if (!ready) {
-            try {
-              socket.close()
-            } catch {
-              // ignore
-            }
-            reject(new Error('Gemini did not answer the call setup in time.'))
-          }
+          if (!ready) cancel('Gemini did not answer the call setup in time.')
         }, 15000)
 
         socket.onopen = () => {
-          socket.send(JSON.stringify({ setup: { model: `models/${minted.model}` } }))
+          socket.send(JSON.stringify(duplex ? { event_type: 'interaction.connect', id: minted.interaction_id }
+            : { setup: { model: `models/${minted.model}` } }))
         }
 
         socket.onmessage = event => {
@@ -1799,8 +2200,25 @@
             return
           }
 
-          if (!ready && frame.setupComplete) {
-            if (gen !== wsGen || ending) return cancel()
+          if (gen !== wsGen || ending) return
+          if (duplex && (frame.event_type === 'error' || frame.event_type === 'interaction.failed' ||
+              frame.event_type === 'interaction.completed' || frame.event_type === 'interaction.cancelled' ||
+              (frame.event_type === 'interaction.status_update' && ['completed', 'cancelled', 'failed'].includes(frame.status)))) {
+            const err = frame.error || frame.interaction?.error || frame
+            const quota = glQuota([err.code, err.status, err.message].join(' '))
+            const message = quota ? 'Duplex quota exceeded.' : 'Duplex interaction ended.'
+            if (!ready) {
+              cancel(message)
+            } else if (socket === ws) {
+              ws = null
+              socket.close()
+              if (quota) recoverFromQuota()
+              else if (frame.event_type === 'error' || frame.event_type === 'interaction.failed' || frame.status === 'failed') fail(message)
+              else void stop()
+            }
+            return
+          }
+          if (!ready && (duplex ? frame.event_type === 'interaction.connected' : frame.setupComplete)) {
             ready = true
             cancelSetup = null
             window.clearTimeout(timeout)
@@ -1813,20 +2231,26 @@
                 // ignore
               }
             }
+            if (duplex) {
+              startDuplexClock()
+              for (const [id, reply] of pendingDuplexResults) {
+                if (send(reply)) pendingDuplexResults.delete(id)
+              }
+            }
             resolve({ fresh })
 
             return
           }
 
           if (ready && socket === ws && gen === wsGen && !ending) {
-            handleFrame(frame)
+            if (duplex) duplexFrame(frame)
+            else handleFrame(frame)
           }
         }
 
         socket.onerror = () => {
           if (!ready) {
-            window.clearTimeout(timeout)
-            reject(new Error('Could not connect to Gemini Live.'))
+            cancel('Could not connect to Gemini Live.')
           }
         }
 
@@ -1834,21 +2258,22 @@
           window.clearTimeout(timeout)
 
           if (!ready) {
-            reject(new Error(event.reason ? glCloseInfo(event).message : 'Gemini closed the call during setup.'))
+            cancel(duplex && glQuota(event.reason) ? 'Duplex quota exceeded.' :
+              event.reason ? glCloseInfo(event).message : 'Gemini closed the call during setup.')
 
             return
           }
 
-          if (socket !== ws || ending) {
+          if (socket !== ws || ending || gen !== wsGen) {
             return
           }
 
           ws = null
-          log('warn', `socket closed ${event.code} ${event.reason || ''}`)
+          log('warn', `socket closed ${event.code}`)
 
           // 1000 with a reason after goAway is routine; anything else is retried while resumable.
           const info = glCloseInfo(event)
-          if (info.quota && recoverFromQuota()) {
+          if ((duplex ? glQuota(event.reason) : info.quota) && recoverFromQuota()) {
             return
           }
           if (info.final) {
@@ -1862,24 +2287,27 @@
       })
     }
 
-    // The default setup can be over a free key's quota when a lighter one is not: drop Search, then
-    // fall back to the 2.5 model. Only before Gemini has spoken, so a live call never changes silently.
+    // A Duplex limit changes transport once. Gemini 4 retains its Search retry.
     function recoverFromQuota() {
-      if (lastModelAudioAt >= state.startedAt || quotaStep >= 2 || ending) {
-        return false
+      if (state.model === GL_DUPLEX && !ending) {
+        const id = callId
+        fallbackToFour()
+        connect({ context: { ...freshContext, carry_over: carryOver() } })
+          .then(() => { if (id === callId) connectedMic() })
+          .catch(error => { if (id === callId) fail(error.message) })
+        return true
       }
-      quotaStep += 1
+      if (lastModelAudioAt >= state.startedAt || noSearch || ending) return false
+      if (micReady) set({ phase: 'reconnecting' })
+      resumeHandle = ''
+      resetTurn()
       noSearch = true
-      const model = quotaStep === 2 && state.model !== GL_FALLBACK_MODEL ? GL_FALLBACK_MODEL : undefined
-      if (model) {
-        addTranscript('system', `Out of quota on ${state.model}, so this call uses ${model}.`, true)
-      }
-      log('warn', `quota close before the first reply: retrying (step ${quotaStep})`)
+      log('warn', 'quota close before the first reply: retrying without Search')
       const id = callId
-      connect({ model, context: freshContext })
+      connect({ context: freshContext })
         .then(() => {
           if (id !== callId) return
-          set({ phase: 'live' })
+          connectedMic()
           if (!healthTimer) healthTimer = window.setInterval(checkCallHealth, 2000)
         })
         .catch(error => {
@@ -1894,12 +2322,58 @@
 
     async function connect(overrides) {
       const id = callId
-      const minted = await mintSession(overrides)
+      try {
+        return await connectOnce(overrides)
+      } catch (error) {
+        if (id !== callId || ending || state.model !== GL_DUPLEX || !glQuota(error)) throw error
+        fallbackToFour()
+        return connectOnce({ ...overrides, resumeHandle: '', context: { ...freshContext, ...overrides.context, carry_over: carryOver() } })
+      }
+    }
+
+    // A scheduled rotation can overlap token creation with the last audio
+    // already in the playback queue. Never open two listening sockets.
+    function prepareResume() {
+      if (preparedResume || !pendingGoAway || turnOpen || !playing.size || !resumeHandle ||
+          state.model !== GL_MODEL || state.phase !== 'live' || pendingSwap || endAfterTurn || ending) return
+      preparedResume = {
+        handle: resumeHandle, at: glNow(),
+        result: mintSession({ resumeHandle }).catch(() => null)
+      }
+    }
+
+    async function connectOnce(overrides) {
+      const id = callId
+      const start = glNow()
+      const prepared = preparedResume
+      preparedResume = null
+      const reuse = state.model === GL_DUPLEX && session?.model === GL_DUPLEX && !overrides.voice &&
+        !overrides.persona && Date.parse(session.expires_at) > Date.now() + 5000
+      const ready = prepared && prepared.handle === overrides.resumeHandle && start - prepared.at < 60000 &&
+        state.model === GL_MODEL && await prepared.result
       if (id !== callId) return
+      const minted = reuse ? session : ready || await mintSession(overrides)
+      if (id !== callId) return
+      const tokenAt = glNow()
+      if (!reuse && !overrides.resumeHandle) {
+        resetDuplexSession()
+        toolSession += 1
+        cancelledCalls.clear()
+        memoryRetry = null
+      }
       session = minted
       voiceApproval = Boolean(minted.voice_approval)
-      set({ agentName: minted.agent_name || state.agentName, model: minted.model, voice: minted.voice, persona: minted.persona, personaLabel: minted.persona_label || minted.persona })
-      await openSocket(minted, { fresh: !overrides.resumeHandle })
+      set({ agentName: minted.agent_name || state.agentName, model: minted.model,
+        thinkingLevel: minted.thinking_level || 'minimal',
+        voice: minted.voice, persona: minted.persona, personaLabel: minted.persona_label || minted.persona })
+      try {
+        await openSocket(minted, { fresh: !reuse && !overrides.resumeHandle })
+        if (micReady && id === callId) log('debug', `reconnect: session ${tokenAt - start} ms, socket ${glNow() - tokenAt} ms`)
+      } catch (error) {
+        // A detached Duplex interaction can expire before the token does.
+        if (reuse && id === callId && session === minted) session = null
+        throw error
+      }
 
       return minted
     }
@@ -1966,16 +2440,32 @@
       }
       const now = glNow()
       verifyMicrophone(now)
+      if (state.model === GL_DUPLEX) return
       if (ending) return
+      // Some Thinking sessions continue to send progress reports without dispatching a lookup.
+      // Give the native tool a chance first. Never time out a tool already running.
+      if (lookupProgressAt && now - lookupProgressAt >= 10000 && state.thinking &&
+          !state.muted && !state.userSpeaking && !playing.size && now - lastUserVoiceAt > 3000 &&
+          !pendingGoAway && canRecoverTool()) {
+        const query = glMemoryLookup(thinkingRequest)
+        if (query && routeOf('recall_memory') === 'server') {
+          recoverTool(query)
+          return
+        }
+      }
       // Untranscribed bursts get a longer grace period and at most one fresh
       // connection until Gemini speaks. Never spend a confirmed retry on noise.
       const suspected = !waitingForReply && !turnOpen && suspectedReplyAt && now - suspectedReplyAt >= 30000
-      const stalled = turnOpen && !turnInterrupted && !turnTools && responseProgressAt &&
-        now - responseProgressAt >= 20000 && !waitingForReply
+      const replyTimeout = state.thinkingLevel === 'minimal' ? 20000 : 90000
+      const stalled = turnOpen && !turnInterrupted && (!turnTools || state.thinking) && responseProgressAt &&
+        now - responseProgressAt >= replyTimeout && !waitingForReply
+      // Neither a queued notice nor a requested switch can finish until this turn closes.
+      const stuckThinking = state.thinking && (stalled || (waitingForReply && now - waitingForReply >= replyTimeout))
       if ((state.muted && !stalled && !pendingStoryContinuation?.sent) ||
-          (!suspected && !stalled && (!waitingForReply || now - waitingForReply < 20000)) || now - lastUserVoiceAt < 3000 ||
-          playing.size || state.userSpeaking || pendingSwap || endAfterTurn || pendingGoAway ||
-          pendingNotices.length || delegationWithApproval() || workingDelegations().length ||
+          (!suspected && !stalled && (!waitingForReply || now - waitingForReply < replyTimeout)) || now - lastUserVoiceAt < 3000 ||
+          playing.size || state.userSpeaking || endAfterTurn || pendingGoAway ||
+          (!stuckThinking && (pendingSwap || pendingNotices.length)) ||
+          delegationWithApproval() || workingDelegations().length ||
           state.activity.some(item => item.status === 'running')) return
 
       resetReplyWatch()
@@ -1996,13 +2486,15 @@
       }
       // A resumed session can remain stuck. Keep local history but never replay a command.
       resumeHandle = ''
-      if (stalled && storyMode && !storyInputPending) pendingStoryContinuation = {}
+      if (stalled && storyMode && !storyInputPending && !pendingNotices.length && !pendingSwap) pendingStoryContinuation = {}
       else if (!pendingStoryContinuation?.sent) clearStoryContinuation()
       sealTranscript('user')
       storyInputPending = false
       addTranscript('system', suspected ? 'No speech transcript received. Checking the connection.' :
         'Gemini stopped responding. Reconnecting with recent conversation context.', true)
-      void reconnect('unresponsive')
+      const swap = pendingSwap
+      pendingSwap = null
+      void reconnect('unresponsive', swap)
     }
 
     function resetUserSpeakingTimer() {
@@ -2031,13 +2523,30 @@
       }, 2500)
     }
 
-    async function reconnect(reason, swap) {
+    function resetTurn() {
+      formatQuestion = ''
+      clearThinkingReply()
+      lookupProgressAt = 0
+      thinkingRequest = progressSpeech = ''
+      sealTranscript('assistant')
+      turnOpen = false
+      skippingReplay = false
+      storySegment = null
+      responseProgressAt = 0
+      turnInterrupted = false
+      turnSpeech = ''
+      turnTools = 0
+      if (state.thinking) set({ thinking: false })
+    }
+
+    async function reconnect(reason, swap, lookup = '') {
       if (reconnecting || ending) {
         return
       }
 
       // Buffered audio survives rotation. Only an unfinished response needs a new cue.
-      const interruptedSpeech = reason !== 'unresponsive' && !swap && turnOpen && !turnInterrupted &&
+      // A progress update is not an unfinished answer. Never prompt a second answer on rotation.
+      const interruptedSpeech = reason !== 'unresponsive' && !swap && !state.thinking && turnOpen && !turnInterrupted &&
         (playing.size > 0 || Boolean(turnSpeech.trim()) || (lastModelAudioAt > 0 && glNow() - lastModelAudioAt < 5000))
 
       const id = callId
@@ -2046,8 +2555,9 @@
       // as setup failures, and avoid resuming the same unstable session again.
       const rapidRetry = lastReconnectAt && glNow() - lastReconnectAt < 60000
       if (!rapidRetry) reconnectAttempts = 0
-      if (rapidRetry || swap) resumeHandle = ''
+      if (rapidRetry || swap || reason === 'toolFallback') resumeHandle = ''
       if (swap) resetReplyWatch()
+      else if (state.thinking && reason !== 'unresponsive') waitingForReply = glNow()
       clearPendingGoAway()
       // Route mid-story drops through the same tracked cue as a completed segment.
       // A second rotation before the next scene must not lose the continuation.
@@ -2065,13 +2575,7 @@
       }
       clearStoryContinuation()
       pendingStoryContinuation = storyContinuation
-      sealTranscript('assistant')
-      turnOpen = false
-      storySegment = null
-      responseProgressAt = 0
-      turnInterrupted = false
-      turnSpeech = ''
-      turnTools = 0
+      resetTurn()
       set({ phase: 'reconnecting' })
       if (swap) {
         flushPlayback()
@@ -2085,7 +2589,9 @@
           reconnectAttempts += 1
 
           try {
-            if (swap) {
+            if (reason === 'toolFallback') {
+              await connect({ thinkingLevel: 'minimal', context: { ...freshContext, carry_over: carryOver() } })
+            } else if (swap) {
               // A persona/voice change needs a new system instruction, so it is a new session
               // that carries the conversation and workspace context over instead of a resumed one.
               await connect({ persona: swap.persona, voice: swap.voice, context: { ...freshContext, ...buildWorkspaceContext(), carry_over: carryOver() } })
@@ -2101,10 +2607,23 @@
             resetMicWatch()
             lastReconnectAt = glNow()
             verifyMicAt = state.muted ? 0 : lastReconnectAt + 6000
-            set({ phase: 'live', error: '' })
+            const buffered = connectedMic()
             scheduleNotices(350)
             const previous = state.transcript[state.transcript.length - 1]
-            if (swap) {
+            if (buffered) {
+              addTranscript('system', 'Reconnected', true)
+              return
+            } else if (reason === 'toolFallback') {
+              addTranscript('system', 'Gemini did not call a tool. Switched to Fast for this call. ' +
+                (lookup ? 'Retrying the memory lookup once.' : 'Please repeat your request.'), true)
+              if (lookup) {
+                memoryRetry = { query: lookup, used: false }
+                waitingForReply = glNow()
+                send({ realtimeInput: { text: '[System] Call recall_memory once with query "' + lookup +
+                  '". Answer the last memory question using only the returned notes. Take no other action.' } })
+              }
+              return
+            } else if (swap) {
               addTranscript('system', `Switched to ${state.personaLabel} · ${state.voice}`, true)
             } else if (reason === 'unresponsive' && !pendingStoryContinuation && replyRecoveries) {
               addTranscript('system', 'Reconnected. Please repeat your last request.', true)
@@ -2198,7 +2717,6 @@
           if (storyPlan?.target) {
             const left = Math.round(storyPlan.target - storyPlan.seconds)
             storyPlan.closing = left <= Math.max(30, glStoryFinale(storyPlan.target))
-            if (storyPlan.nextDirection && storyPlan.replay) storyPlan.replay.lastCorrection = storyPlan.seconds
             storyPlan.nextDirection = ''
           }
         }, continuation.resuming && continuation.partial ? 350 : storyPlan?.target ? 150 : 450)
@@ -2240,6 +2758,7 @@
 
     function updateStoryIntent(text) {
       clearStoryContinuation()
+      skippingReplay = false
       const clean = glSquash(text)
       const open = /\buntil (?:i (?:say|tell|ask)|told)|jab tak (?:main|mai)|जब तक मैं/i.test(clean)
       const command = clean.replace(/\buntil (?:i (?:say|tell you to|ask you to)|told to) stop\b/ig, '')
@@ -2253,7 +2772,10 @@
       const control = (storyMode && /^(?:please[,\s]+)?(?:continue|resume)[.!?]*$/i.test(clean)) ||
         (storyPlan && /^(?:please )?(?:continue|resume|make it|extend|finish|wrap (?:it )?up|add another)\b/i.test(clean))
       const seconds = subject || narrate || resume || control ? glStorySeconds(clean) : 0
-      const request = !choice && !control && (GL_STORY_START.test(clean) ||
+      // A spoken correction can include "narrate a story" without restating the duration.
+      const restart = storyPlan?.target && !seconds && !/\b(?:new|different|another) story\b/i.test(clean) &&
+        /\b(?:from (?:the )?(?:very )?(?:start|beginning)|start (?:it )?(?:over|again)|restart|shuru se)\b|शुरू से|शुरुआत से/i.test(clean)
+      const request = restart || !choice && !control && (GL_STORY_START.test(clean) ||
         (subject && (seconds || open || narrate || /\b(?:sunana|suna)\b|सुनाना/i.test(clean))) ||
         (narrate && (seconds || open)))
       // A descriptive word inside a requested plot ("a quiet village") is not a stop.
@@ -2264,9 +2786,16 @@
       } else if (request || resume || control || choice || (open && /narrating/i.test(clean))) {
         storyMode = true
         if (request || !storyPlan) {
-          storyPlan = seconds || open ? { target: seconds, seconds: 0, words: 0, stalls: 0 } : null
-          if (seconds && !/\b(?:repeat|again|verbatim|recite|read|audiobook|refrain|loop)\b/i.test(clean)) {
-            storyPlan.replay = { partial: '', window: [], position: 0, seen: new Map() }
+          const storyPlanAllowsReplayGuard = Boolean(storyPlan?.replay)
+          const target = seconds || (restart ? storyPlan.target : 0)
+          storyPlan = target || open ? { target, seconds: 0, words: 0, stalls: 0 } : null
+          // "Don't repeat the same scene again" is a request for protection.
+          // Keep an explicit repeat request in a different clause intact.
+          const reading = clean.replace(/\b(?:do not|don['’]?t|never|avoid|no)\s+(?:ever\s+)?(?:repeat(?:ing|s)?|repetition[s]?)\b(?:[^.!?,;]*?\bagain\b)?/ig, '')
+          if (target && (!restart || storyPlanAllowsReplayGuard) &&
+              !/\b(?:verbatim|recite|read|audiobook|refrain|loop)\b/i.test(clean) &&
+              (restart || !/\b(?:repeat|again)\b/i.test(reading))) {
+            storyPlan.replay = { first: true, partial: '', window: [], position: 0, seen: new Map() }
           }
         } else if (seconds) {
           const extend = /\b(?:another|more|longer|extend|add|extra)\b/i.test(clean)
@@ -2275,6 +2804,7 @@
           storyPlan.target = 0
         }
         if (storyPlan) {
+          if (storyPlan.replay) storyPlan.replay.retries = 0
           storyPlan.closing = false
           storyPlan.nextDirection = ''
           storyPlan.awaitingChoice = false
@@ -2290,19 +2820,87 @@
       const plan = storyPlan
       if (!storyMode || !plan?.target || !plan.replay || storyInputPending || turnInterrupted || turnTools) return
       const replay = plan.replay
-      if (!glStoryReplay(replay, spoken, boundary)) return
-      // One correction per repeating turn, with a cooldown measured in story audio.
-      if (plan.seconds - (replay.lastCorrection ?? -Infinity) < 90 || replay.warned ||
-          glStoryBudgetMet(plan) || ending || state.phase !== 'live' || state.userSpeaking ||
-          pendingGoAway || pendingSwap || endAfterTurn || pendingNotices.length ||
+      if (skippingReplay || ending || state.phase !== 'live' || state.userSpeaking ||
+          pendingSwap || endAfterTurn || pendingNotices.length ||
           workingDelegations().length || delegationWithApproval()) return
-      const correction = 'That passage has already been told. Skip the repeated material. Move forward from the last new event with fresh action and dialogue. Do not apologize or recap.'
-      if (boundary) {
-        plan.nextDirection = correction
-      } else if (turnOpen && send({ realtimeInput: { text: '[System] ' + correction + glStoryCue(plan) } })) {
-        replay.warned = true
-        replay.lastCorrection = plan.seconds
+      const repeatedTail = glStoryReplay(replay, spoken, boundary)
+      if (repeatedTail === null) return
+      // Captions arrive in fragments. Remove only the matching suffix of this
+      // turn, including any part displayed before we had enough words to match.
+      const all = turnSpeech + spoken
+      const tokens = Array.from(all.matchAll(/[\p{L}\p{M}\p{N}]+/gu))
+      const cut = tokens[Math.max(0, tokens.length - repeatedTail)]?.index ?? 0
+      const row = state.transcript.at(-1)
+      if (cut < turnSpeech.length && row?.role === 'assistant' && !row.final) {
+        row.text = row.text.slice(0, Math.max(0, row.text.length - (turnSpeech.length - cut)))
+        if (!row.text.trim()) state.transcript.pop()
+        emit()
+      } else if (cut > turnSpeech.length) {
+        addTranscript('assistant', all.slice(turnSpeech.length, cut), false)
       }
+      turnSpeech = all.slice(0, cut)
+      skippingReplay = true
+      replay.first = true
+      replay.window.length = 0
+      replay.partial = ''
+      // Earlier narration may still be playing during automatic session rotation.
+      if (storySegment) flushPlayback(storySegment)
+      replay.retries = turnSpeech.trim() ? 0 : (replay.retries || 0) + 1
+      if (replay.retries >= 3) {
+        storyMode = false
+        addTranscript('system', 'Narration paused because Gemini kept repeating the same scene. Say “resume the story” to try again.', true)
+        return
+      }
+      const correction = 'That passage has already been told. Skip the repeated material. ' +
+        (replay.retries === 2 ? 'Jump ahead in time. Begin with a new line of dialogue showing what changed after this scene.' :
+          'Move forward from the last new event with fresh action and dialogue.') + ' Do not apologize or recap.'
+      plan.nextDirection = correction
+      if (!boundary && turnOpen && !pendingGoAway && !glStoryBudgetMet(plan) &&
+          send({ realtimeInput: { text: '[System] ' + correction + glStoryCue(plan) } })) {
+        plan.nextDirection = ''
+      }
+    }
+
+    function canRecoverTool() {
+      return state.thinkingLevel !== 'minimal' && !turnTools && !turnInterrupted && !storyMode && !storyPlan &&
+        !pendingSwap && !endAfterTurn && !pendingNotices.length && !workingDelegations().length &&
+        !delegationWithApproval() && !reconnecting && !ending && state.phase === 'live' &&
+        !state.activity.some(item => item.status === 'running')
+    }
+
+    function recoverTool(query) {
+      // Retire the old socket before minting a token so a late dispatch cannot race the retry.
+      const old = ws
+      ws = null
+      if (old) old.close(1000, 'tool recovery')
+      resetReplyWatch()
+      clearUserSpeakingTimer()
+      set({ userSpeaking: false })
+      void reconnect('toolFallback', null, query)
+    }
+
+    // Live labels short spoken progress reports only at the end of each audio segment.
+    // Hold both captions and PCM until that boundary. Long replies must still stream.
+    function clearThinkingReply() {
+      if (heldReply) window.clearTimeout(heldReply.timer)
+      heldReply = null
+      streamingReply = false
+    }
+
+    function releaseThinkingReply() {
+      const reply = heldReply
+      if (!reply) return
+      clearThinkingReply()
+      streamingReply = true
+      for (const data of reply.audio) playPcm(data)
+      if (reply.text) addTranscript('assistant', reply.text, false)
+    }
+
+    function holdThinkingReply() {
+      if (!heldReply) {
+        heldReply = { audio: [], bytes: 0, text: '', timer: window.setTimeout(releaseThinkingReply, 8500) }
+      }
+      return heldReply
     }
 
     function handleFrame(frame) {
@@ -2310,6 +2908,7 @@
         const update = frame.sessionResumptionUpdate
         if (update.resumable && update.newHandle) {
           resumeHandle = update.newHandle
+          if (preparedResume && preparedResume.handle !== resumeHandle) preparedResume = null
         }
       }
 
@@ -2321,6 +2920,7 @@
         } else if (turnOpen || playing.size > 0) {
           if (!pendingGoAway) {
             pendingGoAway = true
+            prepareResume()
             goAwayTimer = window.setTimeout(() => {
               goAwayTimer = 0
               if (pendingGoAway && !ending) {
@@ -2335,6 +2935,7 @@
       }
 
       if (frame.toolCall && Array.isArray(frame.toolCall.functionCalls)) {
+        formatQuestion = ''
         resetReplyWatch()
         for (const call of frame.toolCall.functionCalls) {
           turnTools += 1
@@ -2354,7 +2955,24 @@
         return
       }
 
+      // Gemini 4 can finish a spoken progress update while the same request is still running.
+      const extended = state.thinkingLevel !== 'minimal'
+      if (extended && (content.interrupted || content.interactionStatus === 'IDLE')) {
+        if (state.thinking) set({ thinking: false })
+      } else if (extended && content.interactionStatus === 'IN_PROGRESS') {
+        if (!state.thinking) set({ thinking: true })
+        responseProgressAt = glNow()
+        turnOpen = true
+        resetReplyWatch()
+        clearStoryContinuation()
+      }
+      const finished = content.turnComplete && !state.thinking
       if (content.interrupted) {
+        formatQuestion = ''
+        clearThinkingReply()
+        lookupProgressAt = 0
+        thinkingRequest = progressSpeech = ''
+        skippingReplay = false
         turnInterrupted = true
         responseProgressAt = 0
         clearStoryContinuation()
@@ -2363,9 +2981,14 @@
       }
 
       const inputText = storyInputText(content)
+      // Keep the beginning of an utterance so a clipped suffix cannot become a standalone command.
+      if (extended && inputText) thinkingRequest = (thinkingRequest + inputText).slice(0, 2000)
       if (inputText.trim()) {
+        if (memoryRetry?.finished) memoryRetry = null
+        lookupProgressAt = 0
         sealTranscript('assistant')
         addTranscript('user', glFixName(inputText, state.agentName), false)
+        formatQuestion = turnTools ? '' : glPendingFormatQuestion(state.transcript)
         clearStoryContinuation()
         waitingForReply = glNow()
         storyInputPending = true
@@ -2383,6 +3006,7 @@
         storyInputPending = false
         updateStoryIntent(latestUserText())
       }
+      const hold = (extended || formatQuestion) && !storyMode && !storyPlan && !streamingReply && !content.interrupted
       if (content.modelTurn && Array.isArray(content.modelTurn.parts)) {
         if (!turnOpen) {
           turnInterrupted = false
@@ -2401,7 +3025,13 @@
             resetReplyWatch()
             replyRecoveries = 0
             triedMicRecovery = false
-            playPcm(part.inlineData.data)
+            if (skippingReplay) continue
+            if (hold && !streamingReply) {
+              const reply = holdThinkingReply()
+              reply.audio.push(part.inlineData.data)
+              reply.bytes += part.inlineData.data.length
+              if (reply.bytes >= GL_OUTPUT_RATE * 2 * 8 * 4 / 3) releaseThinkingReply()
+            } else playPcm(part.inlineData.data)
           }
         }
       }
@@ -2415,15 +3045,65 @@
         }
         sealTranscript('user')
         const spoken = content.outputTranscription.text.replace(/<no speech>(\{[^}]*\})?/gi, '')
-        addTranscript('assistant', spoken, false)
-        turnSpeech += spoken
-        checkStoryReplay(spoken, Boolean(content.turnComplete))
-      } else if (content.turnComplete) {
+        checkStoryReplay(spoken, Boolean(finished))
+        if (!skippingReplay) {
+          if (hold && !streamingReply) holdThinkingReply().text += spoken
+          else addTranscript('assistant', spoken, false)
+          turnSpeech += spoken
+          // Fast mode can stream as soon as a substantive answer starts.
+          if (!extended && formatQuestion && heldReply && turnSpeech.trim().length >= 4 &&
+              !/^(?:i\b|i['’]|ok|sure|unde|got |of c|cert)/i.test(turnSpeech.trim())) releaseThinkingReply()
+        }
+      } else if (finished) {
         checkStoryReplay('', true)
       }
 
-      if (content.turnComplete) {
-        if (storyPlan?.replay) storyPlan.replay.warned = false
+      if (content.turnComplete && state.thinking) {
+        // A casual opener can be misread as a workspace lookup. Correct only
+        // the first hidden progress report, never replay the user's request.
+        if (!progressSpeech && heldReply && !state.muted && !pendingGoAway && canRecoverTool() &&
+            /\b(?:check\w*|retriev\w*|look\w*|threads?|status)\b/i.test(turnSpeech) &&
+            /^(?:(?:hey|hi|hello) )?(?:hermes )?what(?:s| is) (?:going on|up)$/.test(
+              glSquash(thinkingRequest.toLowerCase().replace(/['’]/g, '').replace(/[.,!?]/g, ' '))) &&
+            state.transcript.filter(row => row.role !== 'system').length === 1) {
+          send({ realtimeInput: { text: '[System] That was a casual greeting. Reply briefly and naturally now without checking work or using tools.' } })
+        }
+        if (!lookupProgressAt && !turnTools && glMemoryLookup(thinkingRequest)) lookupProgressAt = glNow()
+        progressSpeech = (progressSpeech + ' ' + turnSpeech).slice(-1200)
+        clearThinkingReply()
+        sealTranscript('assistant')
+        turnSpeech = ''
+      }
+      if (finished) {
+        const request = thinkingRequest
+        const lookup = extended && routeOf('recall_memory') === 'server' ? glMemoryLookup(request) : ''
+        const fallback = canRecoverTool() && (lookup || glMissingTool(request, progressSpeech, turnSpeech))
+        lookupProgressAt = 0
+        thinkingRequest = progressSpeech = ''
+        if (memoryRetry) memoryRetry.finished = true
+        if (fallback) {
+          recoverTool(lookup)
+          return
+        }
+        const missing = formatQuestion
+        formatQuestion = ''
+        if (missing && heldReply && !turnInterrupted && !turnTools && !storyMode && !storyPlan &&
+            !pendingGoAway && !pendingSwap && !endAfterTurn && !pendingNotices.length &&
+            !workingDelegations().length && !delegationWithApproval() && glFormatAcknowledgement(turnSpeech) &&
+            send({ realtimeInput: { text: '[System] The preceding factual question is still unanswered. Give only its answer in one short sentence. Do not use tools or acknowledge the format. Question: ' + JSON.stringify(missing) } })) {
+          // Discard only the withheld acknowledgement. The next turn cannot retry.
+          resetTurn()
+          clearUserSpeakingTimer()
+          if (state.userSpeaking) set({ userSpeaking: false })
+          waitingForReply = glNow()
+          return
+        }
+        releaseThinkingReply()
+        clearThinkingReply()
+        if (!skippingReplay && storyPlan?.replay && turnSpeech.trim()) storyPlan.replay.retries = 0
+        const skippedReplay = skippingReplay
+        const redirected = skippedReplay && !storyPlan?.nextDirection
+        skippingReplay = false
         if (!content.interrupted && !turnInterrupted && !content.inputTranscription) resetReplyWatch()
         turnOpen = false
         responseProgressAt = 0
@@ -2459,7 +3139,7 @@
             storyBuffers.clear()
             storyMode = false
           }
-          storyPlan.stalls = seconds > (storyPlan.lastSeconds || 0) ? 0 : storyPlan.stalls + 1
+          storyPlan.stalls = skippedReplay || seconds > (storyPlan.lastSeconds || 0) ? 0 : storyPlan.stalls + 1
           storyPlan.lastSeconds = storyPlan.seconds
           // Once a requested finale lands, avoid stacking several one-line endings
           // just to fill the last few seconds. An unfinished sentence still gets a cue.
@@ -2489,7 +3169,11 @@
           !state.userSpeaking
         ) {
           pendingStoryContinuation = { partial: Boolean(storyPlan?.target) && glStoryFragment(spokeThisTurn) }
-          if (!pendingGoAway) {
+          if (redirected && !pendingGoAway) {
+            // The streaming correction already requested a new scene.
+            pendingStoryContinuation.sent = true
+            waitingForReply = glNow()
+          } else if (!pendingGoAway) {
             scheduleStoryContinuation()
           }
         }
@@ -2509,6 +3193,7 @@
           // Overlap the new handshake with buffered audio. The cue still waits for playback.
           void reconnect('goAway')
         } else if (pendingGoAway) {
+          prepareResume()
           afterPlayback(() => {
             if (pendingGoAway && !ending) {
               clearPendingGoAway()
@@ -2530,7 +3215,7 @@
       const working = workingDelegations().length > 0
 
       // While Hermes is already on it, "I'll check on that" is about the running work, not a new job.
-      if (nudged || storyMode || tools > 0 || working || endAfterTurn || pendingSwap || !glPromisedAction(spoke)) {
+      if (memoryRetry || nudged || storyMode || tools > 0 || working || endAfterTurn || pendingSwap || !glPromisedAction(spoke)) {
         return
       }
 
@@ -2565,6 +3250,12 @@
     // the model finished its turn and its audio, and the user is not talking.
 
     function queueNotice(text) {
+      // Duplex cannot receive discrete instructions. Show updates locally even
+      // while the user and model are talking, especially for approval requests.
+      if (state.model === GL_DUPLEX) {
+        addTranscript('system', glClip(glNoticeShown(text), 400), true)
+        return
+      }
       clearStoryContinuation()
       if (!pendingNotices.length) {
         noticesSince = glNow()
@@ -2594,14 +3285,14 @@
       // still never talks over the model.
       const userBusy = now - noticesSince < 8000 && (state.userSpeaking || now - lastUserVoiceAt < 900)
 
-      if (modelBusy || userBusy) {
+      if (modelBusy || userBusy || queuedSpeech) {
         scheduleNotices(500)
 
         return
       }
 
       const text = pendingNotices.splice(0, pendingNotices.length).join('\n\n')
-      send({ realtimeInput: { text } })
+      if (state.model !== GL_DUPLEX) send({ realtimeInput: { text } })
       addTranscript('system', glClip(glNoticeShown(text), 400), true)
     }
 
@@ -2618,8 +3309,17 @@
 
     async function runTool(call) {
       const id = callId
+      const origin = toolSession
       const name = call.name
-      const args = call.args || {}
+      let args = call.args || {}
+      if (memoryRetry) {
+        if (memoryRetry.used || memoryRetry.finished || name !== 'recall_memory' || routeOf(name) !== 'server') {
+          send({ toolResponse: { functionResponses: [{ id: call.id, name, response: { error: 'Only one memory lookup is allowed during recovery.' } }] } })
+          return
+        }
+        memoryRetry.used = true
+        args = { query: memoryRetry.query }
+      }
       const label = (TOOL_LABELS[name] || name).replace('Hermes', state.agentName)
       const item = addActivity(name, label, 'running', summariseArgs(name, args))
       let result
@@ -2657,13 +3357,16 @@
         finishActivity(item, result && result.error ? 'error' : 'done', result && result.error ? String(result.error) : item.detail)
       }
 
+      // A real resume keeps outstanding tool IDs. A fresh session cannot accept them.
+      if (origin !== toolSession) return
       if (cancelledCalls.has(call.id)) {
         cancelledCalls.delete(call.id)
 
         return
       }
 
-      send({ toolResponse: { functionResponses: [{ id: call.id, name, response: limitResult(result) }] } })
+      const reply = { toolResponse: { functionResponses: [{ id: call.id, name, response: limitResult(result) }] } }
+      if (!send(reply) && session?.model === GL_DUPLEX) pendingDuplexResults.set(call.id, reply)
     }
 
     function limitResult(result) {
@@ -3035,7 +3738,8 @@
         return
       }
       const action = glClip(next.command || next.description || 'a protected action', 200)
-      d.approval = { id: next.request_id, action, reason: glClip(next.description || '', 200), after: state.transcript.length }
+      // The transcript is a rolling window. Its length stops increasing at 240.
+      d.approval = { id: next.request_id, action, reason: glClip(next.description || '', 200), after: seq }
       emit()
       const gestures = Boolean(env.gestures && env.gestures())
       const ways = [gestures && 'nod to approve or shake their head to deny', voiceApproval && 'say approve or deny', 'use the buttons on screen'].filter(Boolean)
@@ -3107,10 +3811,11 @@
       clearTimeout(approvalWait)
       const d = delegationWithApproval()
       const asked = d && d.approval
-      const index = state.transcript.length - 1
-      const line = state.transcript[index]
-      if (!voiceApproval || !asked || state.muted || !lastUserVoiceAt || glNow() - lastUserVoiceAt > 4000 ||
-          allDelegations().filter(row => row.approval).length !== 1 || state.modelSpeaking || index < asked.after || !line || line.role !== 'user') {
+      const line = state.transcript.at(-1)
+      // Delayed speech may predate the approval prompt. Require fresh live speech.
+      if (!voiceApproval || !asked || state.muted || queuedSpeech || lastVoiceBuffered || !lastUserVoiceAt || glNow() - lastUserVoiceAt > 4000 ||
+          allDelegations().filter(row => row.approval).length !== 1 || state.modelSpeaking || line?.role !== 'user' ||
+          !(Number(line.id.slice(1)) > asked.after)) {
         return
       }
       approvalWait = setTimeout(() => {
@@ -3305,8 +4010,18 @@
       const botsRaw = []
       let botsError = ''
 
+      // Only the merge depends on the active session keys. Fetch the three
+      // independent lists together, keeping recent and bot failures optional.
+      const optional = async (method, params, timeout) => {
+        try { return { value: await env.rpc(method, params, timeout) } }
+        catch (error) { return { error } }
+      }
+      const [live, recentResult, botResult] = await Promise.all([
+        includeActive && env.rpc('session.active_list', { current_session_id: focus.sessionId || null }, 10000),
+        includeRecent && optional('session.list', { limit: 10 }, 10000),
+        includeBots && optional('profiles.list', { include_sessions: true }, 15000)
+      ])
       if (includeActive) {
-        const live = await env.rpc('session.active_list', { current_session_id: focus.sessionId || null }, 10000)
         for (const s of ((live && live.sessions) || []).slice(0, 15)) {
           const lastActive = s.last_active || 0
           const minsAgo = lastActive ? Math.max(0, Math.round((nowMs / 1000 - lastActive) / 60)) : 0
@@ -3339,7 +4054,8 @@
 
       if (includeRecent) {
         try {
-          const stored = await env.rpc('session.list', { limit: 10 }, 10000)
+          if ('error' in recentResult) throw recentResult.error
+          const stored = recentResult.value
           for (const s of ((stored && stored.sessions) || []).filter(r => !liveKeys.has(r.id)).slice(0, 10)) {
             const lastActive = s.last_active || s.updated_at || 0
             recentRaw.push({
@@ -3366,7 +4082,8 @@
 
       if (includeBots) {
         try {
-          const roster = await env.rpc('profiles.list', { include_sessions: true }, 15000)
+          if ('error' in botResult) throw botResult.error
+          const roster = botResult.value
           const liveByKey = new Map(activeRaw.filter(r => r.liveId && r.storedId).map(r => [r.storedId, r.liveId]))
           if (!includeActive) {
             for (const v of threadIndex.values()) {
@@ -3432,7 +4149,8 @@
       if (scope === 'all') {
         state.threads = annotated
       } else {
-        const kept = state.threads.filter(r => r.kind !== scope)
+        const kind = scope === 'bots' ? 'bot' : scope
+        const kept = state.threads.filter(r => r.kind !== kind)
         state.threads = glAnnotateThreads([...kept, ...annotated])
         const retained = new Set(state.threads.map(row => row.id))
         for (const key of threadIndex.keys()) if (!retained.has(key)) threadIndex.delete(key)
@@ -3534,12 +4252,12 @@
       const query = glSquash((args && args.query) || '')
       const { active, recent, bots, all, botsError } = await refreshThreads({ scope })
       const lastSessionId = state.delegation && state.delegation.sessionId
+      const norm = query && glNormalizeRef(query)
+      const tokens = query && glRefTokens(query)
       const filterRow = row => {
         if (!query) {
           return true
         }
-        const norm = glNormalizeRef(query)
-        const tokens = glRefTokens(query)
         const hay = glNormalizeRef(`${row.title} ${row.displayLabel} ${row.bot || ''} ${row.latest || ''}`)
 
         return (norm && hay.includes(norm)) || (tokens.length > 0 && tokens.every(tok => hay.includes(tok)))
@@ -4350,10 +5068,16 @@
       stopTracking()
       teardown()
       dropApproval()
-      set({ phase: 'error', error: message, modelSpeaking: false, userSpeaking: false })
+      set({ phase: 'error', error: message, modelSpeaking: false, userSpeaking: false, thinking: false })
     }
 
     function teardown() {
+      preparedResume = null
+      formatQuestion = ''
+      clearThinkingReply()
+      lookupProgressAt = 0
+      memoryRetry = null
+      thinkingRequest = progressSpeech = ''
       callId += 1
       wsGen += 1
       cancelledCalls.clear()
@@ -4361,6 +5085,8 @@
       if (cancelSetup) cancelSetup()
       cancelSetup = null
       window.clearInterval(healthTimer)
+      resetDuplexSession()
+      session = null
       healthTimer = 0
       resetReplyWatch()
       stopMic()
@@ -4406,6 +5132,7 @@
       }
 
       const id = ++callId
+      const model = options?.model === GL_DUPLEX ? GL_DUPLEX : GL_MODEL
       ending = false
       detectVoice = glCreateVoiceDetector()
       lastReconnectAt = 0
@@ -4422,9 +5149,9 @@
       endAfterTurn = false
       endRequestedAt = 0
       goodbyeNudged = false
-      quotaStep = 0
       noSearch = false
       turnOpen = false
+      skippingReplay = false
       storySegment = null
       responseProgressAt = 0
       turnInterrupted = false
@@ -4452,7 +5179,9 @@
         activity: [],
         delegation: null,
         delegations: [],
-        model: (options && options.model) || '',
+        model,
+        thinkingLevel: glDepth(model, options?.thinkingLevel),
+        thinking: false,
         voice: (options && options.voice) || '',
         persona: (options && options.persona) || ''
       })
@@ -4481,7 +5210,7 @@
         freshContext = context
         await connect({ ...(options || {}), context })
         if (id !== callId) return
-        set({ phase: 'live' })
+        connectedMic()
         if (!ending && !healthTimer) healthTimer = window.setInterval(checkCallHealth, 2000)
       } catch (error) {
         if (id !== callId) return
@@ -4506,7 +5235,7 @@
       stopTracking()
       teardown()
       dropApproval()
-      set({ phase: 'idle', modelSpeaking: false, userSpeaking: false })
+      set({ phase: 'idle', modelSpeaking: false, userSpeaking: false, thinking: false })
     }
 
     function setMuted(muted) {
@@ -4516,6 +5245,9 @@
       const next = Boolean(muted)
 
       if (next && !state.muted) {
+        clearMicQueue()
+        window.clearTimeout(connectedTimer)
+        connectedTimer = 0
         verifyMicAt = 0
         detectVoice = glCreateVoiceDetector()
         lastPossibleVoiceAt = lastUserVoiceAt = 0
@@ -4551,11 +5283,15 @@
     function sendText(text) {
       const clean = glSquash(text)
 
-      if (!clean || state.phase !== 'live') {
+      if (!clean || state.phase !== 'live' || state.model === GL_DUPLEX) {
         return false
       }
 
+      lookupProgressAt = 0
+      if (memoryRetry?.finished) memoryRetry = null
+      if (state.thinkingLevel !== 'minimal') thinkingRequest = clean
       addTranscript('user', clean, true)
+      formatQuestion = turnTools ? '' : glPendingFormatQuestion(state.transcript)
       possibleContinueEcho = ''
       storyInputPending = false
       updateStoryIntent(clean)
@@ -4930,16 +5666,22 @@
   function phaseLabel(call) {
     if (!call) return 'Ready'
     if (call.phase === 'connecting') return 'Connecting…'
-    if (call.phase === 'reconnecting') return 'Reconnecting…'
+    if (call.phase === 'reconnecting') {
+      if (call.muted) return 'Reconnecting — Muted'
+      if (call.micRecovery === 'full') return 'Reconnecting — Buffer full'
+      if (call.micRecovery === 'listening') return 'Reconnecting — Still listening'
+      return 'Reconnecting…'
+    }
     if (call.phase === 'error') return 'Call failed'
     if (call.phase === 'ending') return 'Ending…'
     if (call.phase !== 'live') return 'Ready'
     if (call.muted) return call.pausedUntil ? 'Paused' : 'Muted'
+    if (call.micRecovery === 'sending') return 'Sending buffered speech…'
     if (call.modelSpeaking) return 'Speaking'
     const delegations = getDelegations(call)
     if (delegations.some(d => d && d.approval)) return `${call.agentName} needs you`
     if (delegations.some(d => d && d.status === 'working')) return `${call.agentName} is working`
-    return call.userSpeaking ? 'Hearing you' : 'Listening'
+    return call.userSpeaking ? 'Hearing you' : call.thinking ? 'Thinking…' : call.recentlyConnected ? 'Connected' : 'Listening'
   }
 
   function isActive(call) {
@@ -5381,7 +6123,7 @@
                           h(
                             'div',
                             { style: { display: 'flex', gap: '0.25rem' } },
-                            props.live
+                            props.live && props.call?.model !== GL_DUPLEX
                               ? h(
                                   'button',
                                   {
@@ -5431,33 +6173,25 @@
   function GeminiLivePage() {
     const call = useCall()
     const [status, setStatus] = useState(null)
-    const [models, setModels] = useState([])
     const [tab, setTab] = useState('transcript')
     const [text, setText] = useState('')
-    const [choice, setChoice] = useState({ model: '', voice: '', persona: '' })
+    const [choice, setChoice] = useState({ voice: '', persona: '', thinkingLevel: 'minimal' })
 
     useEffect(() => {
       rest('/status')
-        .then(s => {
-          setStatus(s)
-          if (s && s.configured) {
-            rest('/models')
-              .then(m => setModels((m && m.models) || []))
-              .catch(() => undefined)
-          }
-        })
+        .then(setStatus)
         .catch(err => setStatus({ ok: false, error: (err && err.message) || String(err) }))
       void engine.refreshThreads({ scope: 'all' }).catch(() => undefined)
     }, [])
 
     const live = isActive(call)
+    const [nextModel, setNextModel] = useState(GL_MODEL)
+    const model = live ? call.model : nextModel
+    const duplex = model === GL_DUPLEX
     const workingThreads = call && call.threads ? call.threads.filter(t => t.working).length : 0
     const settings = (status && status.settings) || {}
-    const model = choice.model || call.model || settings.model || 'gemini-3.8-live'
     const voice = choice.voice || call.voice || settings.voice || 'Laomedeia'
     const persona = choice.persona || call.persona || settings.persona || 'hermes'
-    const modelOptions = models.length ? models.map(m => ({ id: m.id, label: m.label })) : [{ id: model, label: model }]
-    if (!modelOptions.some(o => o.id === model)) modelOptions.unshift({ id: model, label: model })
     const voiceOptions = ((status && status.voices) || [voice]).map(v => ({ id: v, label: v }))
     const personaOptions = ((status && status.personas) || [{ id: persona, label: persona }]).map(p => ({ id: p.id, label: p.label }))
     const notConfigured = status && status.ok && !status.configured
@@ -5470,7 +6204,7 @@
         { className: 'glive-stage' },
         h(Orb, { phase: call.phase, size: 208 }),
         h('div', { className: 'glive-stage__phase' }, phaseLabel(call)),
-        h('div', { className: 'glive-dim' }, live ? h('span', null, `${call.model} · ${call.voice} · ${call.personaLabel} · `, h(Elapsed, { since: call.startedAt })) : 'Full-duplex voice with your Hermes agent'),
+        h('div', { className: 'glive-dim' }, live ? h('span', null, `${glModelLabel(model)} · ${call.voice} · ${call.personaLabel} · `, h(Elapsed, { since: call.startedAt })) : 'Full-duplex voice with your Hermes agent'),
         call.phase === 'error' ? h('div', { className: 'glive-error' }, call.error) : null,
         status && status.ok === false ? h('div', { className: 'glive-error' }, status.error || 'The Gemini Live backend is not reachable. Is the plugin enabled?') : null,
         notConfigured
@@ -5489,12 +6223,13 @@
                 h(Button, { key: 'mute', onClick: () => engine.toggleMute(), variant: 'secondary' }, call.muted ? 'Unmute' : 'Mute'),
                 h(Button, { key: 'end', onClick: () => void engine.stop(), variant: 'destructive' }, 'End call')
               ]
-            : h(Button, { disabled: Boolean(notConfigured), onClick: () => void engine.start({ model, voice, persona }) }, 'Start call')
+            : h(Button, { disabled: Boolean(notConfigured), onClick: () => { setNextModel(GL_MODEL); void engine.start({ model, voice, persona, thinkingLevel: choice.thinkingLevel }) } }, 'Start call')
         ),
         h(
           'div',
           { className: 'glive-pickers' },
-          h(Field, { disabled: live, label: 'Model', onChange: v => setChoice(c => Object.assign({}, c, { model: v })), options: modelOptions, value: model }),
+          h(Field, { disabled: live, label: 'Model', onChange: setNextModel, options: GL_MODELS, value: model }),
+          h(Field, { disabled: live, label: 'Thinking', onChange: v => setChoice(c => ({ ...c, thinkingLevel: v })), options: duplex ? GL_THINKING_OPTIONS.slice(1) : GL_THINKING_OPTIONS, value: live ? call.thinkingLevel : glDepth(model, choice.thinkingLevel) }),
           h(Field, {
             label: 'Voice',
             onChange: v => {
@@ -5515,7 +6250,7 @@
           })
         ),
         h(TargetStrip, { call, onOpenThreads: () => setTab('threads') }),
-        live
+        duplex ? h('div', { className: 'glive-dim glive-small' }, 'Duplex is voice-only. Choose Gemini 4 Live for typed messages and timed stories.') : live
           ? h(
               'form',
               {

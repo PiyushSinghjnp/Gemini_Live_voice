@@ -38,6 +38,7 @@ export function installBrowserFakes() {
       const node = new FakeNode()
       node.start = when => {
         ctx.played.push(node.buffer.length)
+        FakeCtx.onPlayback?.(node.buffer)
         setTimeout(() => node.onended && node.onended(), Math.max(0, (when - ctx.currentTime + node.buffer.duration) * 1000))
       }
       node.stop = () => { node.onended && node.onended() }
@@ -59,5 +60,5 @@ export function installBrowserFakes() {
 export function loadEngine() {
   const source = readFileSync(join(here, '..', 'src', 'engine.js'), 'utf8')
 
-  return new Function(`${source}\nreturn { createGeminiLiveEngine, glStorySeconds, glCreateVoiceDetector, glCreateOrb, glGoAwayDelayMs, glNoticeShown, glSample, glSymbolFor, glCondense, glPlain, glPromisedAction, glThreadTitle, glFormatRecency, glAnnotateThreads, glMatchThreads }`)()
+  return new Function(`${source}\nreturn { createGeminiLiveEngine, glStorySeconds, glCreateVoiceDetector, glFloatToPcm16, glCreateOrb, glGoAwayDelayMs, glNoticeShown, glSample, glSymbolFor, glCondense, glPlain, glPromisedAction, glThreadTitle, glFormatRecency, glAnnotateThreads, glMatchThreads }`)()
 }
